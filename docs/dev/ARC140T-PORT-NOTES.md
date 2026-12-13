@@ -50,6 +50,24 @@ Installed in the Kindi distro from Intel GitHub releases (sha256 verified agains
     matrix_mad builtins. => the DPAS/sub-group-16 worry did not materialize at compile time. Runtime CORRECTNESS is still untested.
 - `ocloc compile` has no `-include`; prepend the stub text to a copy of the file instead.
 
+## Port step 1: ternary.cl (DONE, verified on the card 2026-12-13)
+RUNNING ON THE GPU: kindi.arc.ze works under WSL2 (Level Zero via libze_loader + libze_intel_gpu on /dev/dxg). Run tests in the distro as root:
+`PYTHONPATH=/opt/kindi-src KINDI_ARC_CACHE=/opt/kindi-cache python3 -m kindi.arc.ttest --make /opt/tt` then `--data /opt/tt`
+(needs `apt install python3-numpy`; copy the repo to /opt/kindi-src and strip CRs: `find ... -name '*.cl' -o -name '*.py' | xargs sed -i 's/\r$//'`).
+KEY FINDING: this GPU's DPAS is 8 wide. The SIMD16 form of `intel_sub_group_bf16_bf16_matrix_mad_k16(short8 a, int8 b, float8)` that the
+kernels use (Xe2 layout) COMPILES but computes garbage (all-ones gives 0, not 16). The SIMD8 form works and matches numpy exactly:
+  `float8 C = intel_sub_group_bf16_bf16_matrix_mad_k16(int8 a, int8 b, float8 c)` at `intel_reqd_sub_group_size(8)`:
+  C 8x8 += A 8x16 * B 16x8. b[v] of lane n = K pair (2v, 2v+1) of column n. a[v] of lane l = K pair (2l, 2l+1) of ROW v (A transposed
+  relative to b). c[m] of lane n = C[row m][col n]. Probes: tools/arc140t/dpas_probe.py (SIMD16, garbage), dpas8_probe.py (random check
+  vs numpy), dpas8_map.py (one-hot layout map).
+Changes: `ze.py` (0x7d51 -> IP "arl-h", `NO_2D_BLOCK_IDS`, `build_options()` adds -DNO_2D_BLOCK; env KINDI_ARC_NO_2D_BLOCK=1/0 overrides),
+`ternary.cl` (`#ifdef NO_2D_BLOCK` a SIMD8 `gemm_ptq`: a sub-group = 8 weight rows, A tile by `intel_sub_group_block_read` of 8 uints per
+token row, rows >= Tp read 0; the original kernel is untouched in the `#else`). Same grid as before.
+Result: ttest PASS (gemv_ptq, gemv_ptq2, gemm_ptq rel_err 7e-6, k_had, k_embed_ptq, k_mm_f32). Decode gemv_ptq2 reaches ~47 GB/s.
+Speed of the first SIMD8 gemm_ptq is only 0.2-0.3 TFLOPS (naive; optimize later: reuse the A tile across more sub-groups, local memory).
+IMPLICATION for the rest: every kernel using the SIMD16 DPAS form (attn.cl, kq.cl, moe.cl, qwen4*.cl) needs a SIMD8 rewrite like this one,
+not only the 2-D block reads. Same method: probe layout, write `#ifdef NO_2D_BLOCK` variant, run its card test.
+
 ## Kernel facts (for the port)
 - 2-D block reads: 16 uses in attn.cl (7), kq.cl (6), moe.cl (1), ternary.cl (1). Replace with plain/`intel_sub_group_block_read*`.
 - DPAS builtins: f16 k16 (29), bf16 k16 (13), i8 k32 (8). On Alchemist-generation XMX the DPAS sub-group width is 8, the kernels use 16
@@ -58,7 +76,7 @@ Installed in the Kindi distro from Intel GitHub releases (sha256 verified agains
 
 ## Decision log / next steps
 1. [done] Current compute-runtime + ocloc installed; kernels compile for 0x7d51 except for the 2-D block reads (see part 2).
-2. [next] Replace the 16 `intel_sub_group_2d_block_read*` calls (attn.cl 7, kq.cl 6, moe.cl 1, ternary.cl 1) with plain / sub-group block loads that
+2. [ternary.cl done; attn/kq/moe/qwen4/qwen4p next] Replace the 16 `intel_sub_group_2d_block_read*` calls (attn.cl 7, kq.cl 6, moe.cl 1, ternary.cl 1) with plain / sub-group block loads that
    reproduce the same register layouts (16b_32r16x1c = 32 rows x 16 cols of 16-bit, 'transform' = VNNI-packed, 'transpose' = transposed 32b).
    Validate each kernel against its reference (ktest.py, q4test.py, reftaps.py). Then add 0x7d51 to ze.IP (ip `arl-h`), cards.py INTEL_NAMES, install scripts.
 3. Patch WSL2 detection (/dev/dxg) in install_arc.sh and cards.py.
