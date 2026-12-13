@@ -3,3 +3,6 @@ kindi/COMMIT export-subst
 # checked out with LF on every OS, also with core.autocrlf=true.
 *.ps1 text eol=lf
 *.sh text eol=lf
+# Kernel sources are hashed for the compiled-kernel cache (kindi/arc/ze.py): keep LF on every OS.
+*.cl text eol=lf
+*.h text eol=lf
