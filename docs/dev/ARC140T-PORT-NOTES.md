@@ -177,3 +177,9 @@ k_fa_merge, k_fa_pmerge, k_kt needed no change. Design (comment block in attn.cl
 `tools/install_arc.sh` now merges its server (container = service name, port, model, ctx) into `~/.kindi/install.json`, the file
 install.ps1's Console, status check and printed `OPENAI_BASE_URL` hint read (before, they found no server and fell back to port
 8093). The Arc server is bonsai-2b on port 8121. install.sh's `--uninstall` still only knows Docker containers.
+
+## Step 7: Intel GPU check before the WSL2 message (install.sh)
+
+The Intel block (sysfs loop, WSL2 id from `KINDI_ARC_DID`, else the Level Zero probe in `kindi/cards.py` via `src_dir`) now runs
+before the "WSL2: no GPU that Kindi can use" message, which is printed only when no Intel Arc GPU was found or `--gpu cpu` is set.
+Tested in the Kindi distro with `--dry-run` (no env var): auto picks the Arc engine with a consistent message; `--gpu cpu` keeps the CPU wording.
