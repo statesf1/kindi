@@ -98,7 +98,29 @@ not only the 2-D block reads. Same method: probe layout, write `#ifdef NO_2D_BLO
   kernels already ported; with KINDI_ARC_GI=0 and the default BT the engine should not need them). The host must not select them for 0x7d51 (host-side selection is NOT yet patched). Port order suggestion:
   the int8 gemm_q4k/q6k via the SIMD8 `intel_sub_group_i8_u8_matrix_mad_k32` (probe its layout first
   with a dpas8_map-style script), then gemmc/gemmd/gemmbk/gemmi (optimizations of the above: only if needed).
-- Remaining files with the SIMD16 DPAS / 2-D reads: attn.cl, moe.cl, qwen4.cl, qwen4p.cl.
+- Remaining files with the SIMD16 DPAS / 2-D reads: moe.cl, qwen4.cl, qwen4p.cl.
+
+## Port step 3: attn.cl (default path DONE, verified on the card 2026-12-13)
+Ported (under `#ifdef NO_2D_BLOCK`, original untouched in `#else`): k_fa_split, k_fa_pf, k_fa_pfs (the shared FA_VARS / FA_LOAD / FA_BLOCK macros);
+k_fa_merge, k_fa_pmerge, k_kt needed no change. Design (comment block in attn.cl):
+- 8-wide f16 DPAS `intel_sub_group_f16_f16_matrix_mad_k16(int8 a, int8 b, float8 c)`, same layout as the bf16 one (a[v] of lane l = K pair (2l,2l+1) of
+  row v; b[v] of lane n = K pair (2v,2v+1) of column n; c[m] of lane n = row m, column n).
+- S = q K^T: A = queries (a[m] = dims (2l,2l+1) of row m, built in FA_LOAD from a float2 per lane); B = keys, lane n = key, b[v] = its dims (2v,2v+1) = one
+  32-byte read per lane (`K_LOAD8`; with -DKT two 16-bit reads from the dims-major copy); 8 keys per tile; key row clamped to ctx-1, masked after.
+- O += P V: the reduction index kappa of 16 keys can be ANY labelling if P and V agree: kappa=2l is key k0+16jj+l (S tile 2jj), kappa=2l+1 is key
+  k0+16jj+8+l (S tile 2jj+1). So P (A operand) = as_int(half2(S[2jj][m], S[2jj+1][m])) in each lane, NO shuffles; V (B operand, lane = output dim) b[v] =
+  the 16-bit values of keys k0+16jj+v and +8 at that dim: plain loads, 0 for keys >= ctx (what the zero-filling 2-D read gave).
+- Register budget: two 8-wide sub-groups per 8 query rows, sub-group (id & 1) owns output dims 128 hf .. +127 (16 float8 tiles = as many accumulators as
+  before) and both recompute S + softmax redundantly. k_fa_split local (16,) = 2 sub-groups; k_fa_pf local 128 = 16 sub-groups = 8 row tiles x 2:
+  host launches UNCHANGED. Macros FA_REQ / FA_RG / FA_DIM(i) / FA_NO make the epilogues common to both widths.
+- Not supported on this path (compile #error): FA_QSLM, FA_ILP, FA_PROBE. FA_PIPE is accepted and ignored (pure pipelining hint). KT, KB, FA_NATIVE work.
+- Guarded out: k_fa_pf2, k_fa_pf3 (`#ifndef NO_2D_BLOCK`).
+- Tests (WSL2, root): `python3 -m kindi.arc.ktest --make /opt/kt --ctx 4096` (3.7 s; also --ctx 16384, 10 s), then
+  `python3 -m kindi.arc.ktest --data /opt/kt --attn-only --default-path [--attn-variants "0:64,1:128,0:128:32:FA_NATIVE+FA_PIPE=1"]`.
+  Result: KTEST PASS; fa_split (24-32 cases) and fa_pf max rel_err 4.7e-4 (tol 1e-2) for default, KB=64, KT=1, FA_NATIVE+FA_PIPE, ctx 4096 and 16384.
+  NOT covered by --default-path: k_fa_pfs (+pmerge) is ported but UNTESTED (the full test also calls the guarded-out pf2/pf3).
+- Speed (first, unoptimized): decode split+merge 1.1-1.7 ms/layer at 2K-8K, T=1; prompt k_fa_pf (256 tokens) 55 ms at pos 2048, 208 ms at pos 8192.
+  Headroom: S is computed twice, V uses scalar 16-bit loads (256 per lane per 16 keys), 1.5 KB of live state per lane spills.
 
 ## Kernel facts (for the port)
 - 2-D block reads: 16 uses in attn.cl (7), kq.cl (6), moe.cl (1), ternary.cl (1). Replace with plain/`intel_sub_group_block_read*`.
