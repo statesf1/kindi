@@ -133,6 +133,13 @@ k_fa_merge, k_fa_pmerge, k_kt needed no change. Design (comment block in attn.cl
   --ref kindi/reference.json --ctx 4096 --speed 32 --prefill 256,1024`  (kindi/reference.json = the llama.cpp reference for the 2B, 5 prompts incl. 3,014 ids).
 - RESULT: `GATE PASS: 192 / 192 agree, 0 near-tie misses, 0 hard misses (32 s)`. Loaded 0.67 GB on the card in 8 s. Decode 25.4 ms/token = 39.3 tok/s;
   prompt reading 120 tok/s (256) and 111 tok/s (1024). NO kernel was tuned for this GPU yet.
+- SERVING (done, same day): the Arc server backend only knew 27B / MoE / Qwen4 / Inkling. Added (kindi/arc/backend.py, arcverify.py): `ArcEngine` builds
+  `bonsai.Model` when the qwen35 GGUF has `prism.hadamard.block_size`; `ArcBackend._read` drafts only if the model has an MTP head (Bonsai has none: plain decode);
+  `kindi arc pack` gives Bonsai files their catalog id (bonsai-2b ...); `arcverify` has Bonsai rows (reference.json for 2b, reference-4b/9b/27b/bonsai25-27b.json
+  for the others; uses bonsairun.gate, ctx 8192). Tested in the Kindi distro with a venv (/opt/kvenv: numpy<3 fastapi==0.115.6 uvicorn==0.32.1 Jinja2==3.1.4
+  MarkupSafe==3.0.2): `python -m kindi arc pack GGUF /opt/pack`; `python -m kindi verify` -> `PASS: bonsai-2b on the Intel Arc engine (33 s)`;
+  `python -m kindi serve --host 127.0.0.1 --port 8201` (env KINDI_PACK=/opt/pack KINDI_STATE_DIR=/opt/state KINDI_ARC_CACHE=/opt/kindi-cache KINDI_CTX=8192)
+  -> /health ok, /v1/models, /v1/chat/completions answers coherently at ~38 tok/s (prompt 26 tokens in 0.52 s).
 - Still to do: card detection (cards.py intel_cards, install.sh, install_arc.sh, install.ps1) for 0x7d51 under WSL2 (/dev/dxg), `kindi serve` on the Arc
   engine, the larger Bonsai models, MoE / Qwen4 engines (moe.cl, qwen4*.cl not ported), speed work.
 
