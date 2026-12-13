@@ -301,7 +301,57 @@ kernel void gemm_q4k(global const uchar* QS, global const uchar* HD, int R, int 
 /* Q6_K: the 32 values 128 n + 32 p .. + 31 of a block are one DPAS K step, their codes as signed bytes (code - 32);
    the two halves (16 values each) have their own scales, so each half is one DPAS with the other half's codes 0 */
 inline uint s6(uint v) { v ^= 0x20202020u; return v | ((v & 0x20202020u) * 6u); }
-#ifndef NO_2D_BLOCK   /* 16-wide matrix-unit kernel: not yet ported to the 8-wide DPAS of the Arc 140T (docs/dev/ARC140T-PORT-NOTES.md) */
+#ifdef NO_2D_BLOCK
+/* Xe-LPG+ (Arc 140T): as gemm_q4k above (8-wide int8 DPAS, sub-group = 8 weight rows x GT tokens, 16 sub-groups = 16 rows x 256
+   tokens, A tile = one block read of 8 uints per token row); here the signed B operands c0 / c1 are the two 16-value halves. */
+__attribute__((intel_reqd_sub_group_size(8))) __attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void gemm_q6k(global const uchar* QL, global const uchar* QH, global const char* SC, global const ushort* D,
+                     int R, int K, global const char* xq, global const float* xs, global const int* sx, int T,
+                     global float* y, int ystride, int acc) {
+    const int l = get_sub_group_local_id(), sgi = get_sub_group_id();
+    const int r = get_group_id(0) * 16 + 8 * (sgi & 1) + l;
+    const int t0 = (get_group_id(1) * 8 + (sgi >> 1)) * GT;
+    if (t0 >= T) return;
+    const int nb = K >> 8, rr = min(r, R - 1);
+    float A[GT];
+    for (int t = 0; t < GT; t++) A[t] = 0.f;
+    for (int sb = 0; sb < nb; sb++) {
+        const long blk = (long)rr * nb + sb;
+        global const uint* ql = (global const uint*)(QL + blk * 128);
+        global const uint* qh = (global const uint*)(QH + blk * 64);
+        const int16 scv = convert_int16(vload16(0, SC + blk * 16));
+        const float d = h2f(D[blk]);
+        int I[GT];
+        for (int t = 0; t < GT; t++) I[t] = 0;
+        for (int n = 0; n < 2; n++) {
+            const uint8 hb = vload8(n, qh);
+            for (int p = 0; p < 4; p++) {
+                const uint8 lb = vload8(2 * n + (p & 1), ql);
+                const uint8 code = ((lb >> (uint8)(4 * (p >> 1))) & (uint8)0x0F0F0F0Fu) |
+                                   (((hb >> (uint8)(2 * p)) & (uint8)0x03030303u) << (uint8)4);
+                int8 c;
+                c.s0 = s6(code.s0); c.s1 = s6(code.s1); c.s2 = s6(code.s2); c.s3 = s6(code.s3);
+                c.s4 = s6(code.s4); c.s5 = s6(code.s5); c.s6 = s6(code.s6); c.s7 = s6(code.s7);
+                const int8 c0 = (int8)(c.s0, c.s1, c.s2, c.s3, 0, 0, 0, 0);
+                const int8 c1 = (int8)(0, 0, 0, 0, c.s4, c.s5, c.s6, c.s7);
+                const int g = 8 * n + 2 * p;
+                const int sa = scv[g], sbb = scv[g + 1];
+                const int k0 = 256 * sb + 128 * n + 32 * p;
+                for (int tt = 0; tt < GT / 8; tt++) {
+                    int8 a;
+                    for (int m = 0; m < 8; m++)
+                        a[m] = (int)intel_sub_group_block_read((global const uint*)(xq + (long)(t0 + 8 * tt + m) * K + k0));
+                    const int8 p0 = intel_sub_group_i8_i8_matrix_mad_k32(a, c0, (int8)0);
+                    const int8 p1 = intel_sub_group_i8_i8_matrix_mad_k32(a, c1, (int8)0);
+                    for (int m = 0; m < 8; m++) I[8 * tt + m] += p0[m] * sa + p1[m] * sbb;
+                }
+            }
+        }
+        for (int t = 0; t < GT; t++) A[t] += (float)I[t] * (d * xs[(long)(t0 + t) * nb + sb]);
+    }
+    GEMM_STORE
+}
+#else
 REQ __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void gemm_q6k(global const uchar* QL, global const uchar* QH, global const char* SC, global const ushort* D,
                      int R, int K, global const char* xq, global const float* xs, global const int* sx, int T,

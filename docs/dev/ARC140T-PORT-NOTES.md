@@ -89,11 +89,13 @@ not only the 2-D block reads. Same method: probe layout, write `#ifdef NO_2D_BLO
   c[m] of lane n = C[row m][col n]. gemm_q4k: sub-group = 8 weight rows x GT=32 tokens; 16 sub-groups per work-group = 16 rows x 256 tokens
   (sub-group s: rows 16 gx + 8 (s&1), token block s>>1), so the launch ((R+15)/16, (T+255)/256), local 128 is unchanged. A tile = one block
   read of 8 uints per token row (32 bytes); B = the existing lo/hi nibble uint8s. Like the 16-wide kernel it reads whole 32-token tiles (xq/sx/xs
-  need padding rows to a multiple of 256 tokens: the test allocates that). Test: `python3 tools/arc140t/test_gemm_q4k.py` -> rel_err 1e-7,
+  need padding rows to a multiple of 256 tokens: the test allocates that). Test: `python3 tools/arc140t/test_gemm_int8.py q4k` -> rel_err 1e-7,
   ok on (200,5120,70) (205,2048,300) (16,256,1) (131,1024,33); 1.1 TOPS (int8) on gate/up, 0.85 on down.
+- PORTED (iteration 1, passed first time): `gemm_q6k`, same recipe as gemm_q4k (the signed i8_i8 form; B = c0 / c1, the two 16-value halves of
+  the 6-bit codes). `python3 tools/arc140t/test_gemm_int8.py q6k` (or no argument for both): rel_err ~1e-7 on all four shapes, 0.8 TOPS on `down`.
 - HOST NOTE: qwen35.py uses gemmi_* (GI=32) by default; set KINDI_ARC_GI=0 to use gemm_q4k/gemm_q6k until gemmi is ported to 8-wide.
-- GUARDED OUT (`#ifndef NO_2D_BLOCK`, absent on this GPU until ported): gemm_q6k (int8 DPAS, 16-wide), gemmi_*, gemmc_*, gemmd_*,
-  gemmbk_*. The host must not select them for 0x7d51 (host-side selection is NOT yet patched). Port order suggestion:
+- GUARDED OUT (`#ifndef NO_2D_BLOCK`, absent on this GPU until ported): gemmi_*, gemmc_*, gemmd_*, gemmbk_* (all are optimizations of the
+  kernels already ported; with KINDI_ARC_GI=0 and the default BT the engine should not need them). The host must not select them for 0x7d51 (host-side selection is NOT yet patched). Port order suggestion:
   the int8 gemm_q4k/q6k via the SIMD8 `intel_sub_group_i8_u8_matrix_mad_k32` (probe its layout first
   with a dpas8_map-style script), then gemmc/gemmd/gemmbk/gemmi (optimizations of the above: only if needed).
 - Remaining files with the SIMD16 DPAS / 2-D reads: attn.cl, moe.cl, qwen4.cl, qwen4p.cl.
