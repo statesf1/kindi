@@ -76,9 +76,16 @@ not only the 2-D block reads. Same method: probe layout, write `#ifdef NO_2D_BLO
   construction is per-lane and unchanged. Grid unchanged ((T+BT-1)/BT, (R+127)/128), local 128.
   Test: `python -m kindi.arc.gemmsweep --make /opt/gs` then `--data /opt/gs`: gemmb_Q4_K rel_err 1.85e-3, gemmb_Q6_K 1.69e-3 (test tol 1e-2),
   ok at BT 64 / 96 / 128. Speed 0.5-0.7 TFLOPS at BT 64 (BT 96/128 are slower here: keep BT 64).
+- PORTED (iteration 1, passed first time): `gemm_bf16` (bf16 x bf16, dequantize-once path). SIMD8, tile 32 tokens x 32 rows per sub-group (4x4 DPAS
+  tiles of 8x8, same 16 accumulators), 16 sub-groups per work-group = 64 tokens x 256 rows, grid/local unchanged. B operand: b[v] of lane l =
+  Wp[k0/2 + v][r0 + 8j + l] (plain coalesced uint loads, no 2-D read); A as in gemmb (block read of 8 uints per token row). Test:
+  `python -m kindi.arc.gemmsweep --data /opt/gs --bf16` (needs `--make` first): rel_err 1.32e-6 (tol 1e-3), 0.6-0.7 TFLOPS on the 27B shapes.
+  Perf headroom is large (peak XMX is far higher): each K step does 32 block reads + 32 loads per 16 DPAS; try wider/shared-local-memory loads.
+  Note: gemmsweep.py --data unconditionally asks for gemmi_q4k, so it ends with zeKernelCreate 0x78000011 (invalid kernel name) on this GPU: expected
+  until gemmi is ported; the host must never request a guarded-out kernel on 0x7d51.
 - GUARDED OUT (`#ifndef NO_2D_BLOCK`, absent on this GPU until ported): gemm_q4k, gemm_q6k (int8 DPAS, 16-wide), gemmi_*, gemmc_*, gemmd_*,
-  gemmbk_*, gemm_bf16. The host must not select them for 0x7d51 (host-side selection is NOT yet patched). Port order suggestion:
-  gemm_bf16 (used by q4test gemm_bf16), then the int8 gemm_q4k/q6k via the SIMD8 `intel_sub_group_i8_u8_matrix_mad_k32` (probe its layout first
+  gemmbk_*. The host must not select them for 0x7d51 (host-side selection is NOT yet patched). Port order suggestion:
+  the int8 gemm_q4k/q6k via the SIMD8 `intel_sub_group_i8_u8_matrix_mad_k32` (probe its layout first
   with a dpas8_map-style script), then gemmc/gemmd/gemmbk/gemmi (optimizations of the above: only if needed).
 - Remaining files with the SIMD16 DPAS / 2-D reads: attn.cl, moe.cl, qwen4.cl, qwen4p.cl.
 
