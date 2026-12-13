@@ -135,11 +135,14 @@ IP = {0xe223: "bmg-g31", 0xe20b: "bmg-g21", 0xe20c: "bmg-g21",
 NO_2D_BLOCK_IDS = {0x7d51}
 
 
-def build_options(options, device_id):
+def no_2d_block(device_id):
+    """True for a GPU that runs the 8-wide kernels (-DNO_2D_BLOCK): no 2-D block I/O, 8-wide DPAS"""
     f = os.environ.get("KINDI_ARC_NO_2D_BLOCK")
-    if f == "1" or (f != "0" and device_id in NO_2D_BLOCK_IDS):
-        return (options + " -DNO_2D_BLOCK").strip()
-    return options
+    return f == "1" or (f != "0" and device_id in NO_2D_BLOCK_IDS)
+
+
+def build_options(options, device_id):
+    return (options + " -DNO_2D_BLOCK").strip() if no_2d_block(device_id) else options
 
 
 def unsupported(device_id):

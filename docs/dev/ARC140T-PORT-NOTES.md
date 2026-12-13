@@ -122,6 +122,20 @@ k_fa_merge, k_fa_pmerge, k_kt needed no change. Design (comment block in attn.cl
 - Speed (first, unoptimized): decode split+merge 1.1-1.7 ms/layer at 2K-8K, T=1; prompt k_fa_pf (256 tokens) 55 ms at pos 2048, 208 ms at pos 8192.
   Headroom: S is computed twice, V uses scalar 16-bit loads (256 per lane per 16 keys), 1.5 KB of live state per lane spills.
 
+## Port step 4: host side + FIRST END-TO-END RESULT (2026-12-13)
+- Host patch: `ze.no_2d_block(device_id)` (the single predicate; `build_options` uses it) and `qwen35.Model._pcfg` returns plain settings
+  ("0", 1, False, 1) on such a device, because the gated engines' default gemmd / gemmbk kernels are guarded out. Everything else the Bonsai engine
+  selects by default already exists: gemmb (PB=""), k_fa_pf (PA="", PFS=0), gemm_ptq, gemv_ptq2, gdn.cl, k_had.
+- Model: Ternary-Bonsai-2-2B-PTQ1_0.gguf (429,183,456 bytes, sha256 36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa, from
+  https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf/resolve/main/Ternary-Bonsai-2-2B-PTQ1_0.gguf; reachable from the corporate network),
+  kept in the Kindi distro at /opt/models.
+- RUN: `PYTHONPATH=/opt/kindi-src KINDI_ARC_CACHE=/opt/kindi-cache python3 -u -m kindi.arc.bonsairun /opt/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf
+  --ref kindi/reference.json --ctx 4096 --speed 32 --prefill 256,1024`  (kindi/reference.json = the llama.cpp reference for the 2B, 5 prompts incl. 3,014 ids).
+- RESULT: `GATE PASS: 192 / 192 agree, 0 near-tie misses, 0 hard misses (32 s)`. Loaded 0.67 GB on the card in 8 s. Decode 25.4 ms/token = 39.3 tok/s;
+  prompt reading 120 tok/s (256) and 111 tok/s (1024). NO kernel was tuned for this GPU yet.
+- Still to do: card detection (cards.py intel_cards, install.sh, install_arc.sh, install.ps1) for 0x7d51 under WSL2 (/dev/dxg), `kindi serve` on the Arc
+  engine, the larger Bonsai models, MoE / Qwen4 engines (moe.cl, qwen4*.cl not ported), speed work.
+
 ## Kernel facts (for the port)
 - 2-D block reads: 16 uses in attn.cl (7), kq.cl (6), moe.cl (1), ternary.cl (1). Replace with plain/`intel_sub_group_block_read*`.
 - DPAS builtins: f16 k16 (29), bf16 k16 (13), i8 k32 (8). On Alchemist-generation XMX the DPAS sub-group width is 8, the kernels use 16
