@@ -312,6 +312,29 @@ if [ $VERIFY = 1 ]; then
     run env $SVC_ENV PYTHONPATH="$HERE" "$PY" -m kindi verify || die "kindi verify did not pass: no service is installed"
 fi
 
+# the server list that install.sh keeps (~/.kindi/install.json): the Windows console (install.ps1) and its printed hint read the
+# port and model from it. This server is added; the entries of other servers stay.
+if [ $DRY = 0 ]; then
+    STATE_JSON=$HOME/.kindi/install.json
+    mkdir -p "$(dirname "$STATE_JSON")"
+    SVC="$SVC_NAME" SVC_PORT="$PORT" SVC_MODEL="$MODEL_NAME" SVC_MODEL_KEY="$MODEL_KEY" SVC_CTX="${ARC_CTX:-0}" SVC_VER="$VERSION" \
+        python3 - "$STATE_JSON" <<'PYEOF' || say "warning: could not update $STATE_JSON (the Windows console will not list this server)"
+import json, os, sys, time
+p = sys.argv[1]
+try:
+    d = json.load(open(p))
+except (OSError, ValueError):
+    d = {}
+d.setdefault("version", os.environ["SVC_VER"]); d.setdefault("source", "arc"); d.setdefault("gpu_access", "arc")
+d["installed"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+sv = [s for s in d.get("servers", []) if s.get("container") != os.environ["SVC"]]
+sv.append({"container": os.environ["SVC"], "port": int(os.environ["SVC_PORT"]), "backend": "arc", "profile": "arc",
+           "model": os.environ["SVC_MODEL"], "ctx": int(os.environ["SVC_CTX"]), "gpus": ""})
+d["servers"] = sv
+json.dump(d, open(p, "w"), indent=1)
+PYEOF
+fi
+
 # ---- 6. the service
 UNIT=$HOME/.config/systemd/user/$SVC_NAME.service
 if [ $SERVICE = 1 ] && [ -f "$UNIT" ] && [ $FORCE = 0 ]; then

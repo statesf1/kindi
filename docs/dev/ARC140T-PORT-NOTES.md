@@ -171,3 +171,9 @@ k_fa_merge, k_fa_pmerge, k_kt needed no change. Design (comment block in attn.cl
 - `install.sh`: 0x7d51 recognised; WSL2 id via `KINDI_ARC_DID`; `--gpu arc` default model bonsai-2b on this GPU/WSL2.
 - `install.ps1`: detects `VEN_8086&DEV_7D51`; with no NVIDIA/AMD it adds `--gpu arc` and skips the Docker setup (the Arc engine has no
   container; the stock CPU image build, with its CUDA download, is never reached). Only parse-checked, not run end to end.
+
+## Step 6: Windows console listing
+
+`tools/install_arc.sh` now merges its server (container = service name, port, model, ctx) into `~/.kindi/install.json`, the file
+install.ps1's Console, status check and printed `OPENAI_BASE_URL` hint read (before, they found no server and fell back to port
+8093). The Arc server is bonsai-2b on port 8121. install.sh's `--uninstall` still only knows Docker containers.
