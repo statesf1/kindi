@@ -202,6 +202,7 @@ inline short8 a_tile(global const char* xq, int K, int t0, int k0) {
             *o = acc ? *o + A[t] : A[t];                                                                           \
         }
 
+#ifndef NO_2D_BLOCK   /* 16-wide matrix-unit kernel: not yet ported to the 8-wide DPAS of the Arc 140T (docs/dev/ARC140T-PORT-NOTES.md) */
 REQ __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void gemm_q4k(global const uchar* QS, global const uchar* HD, int R, int K, global const char* xq,
                      global const float* xs, global const int* sx, int T, global float* y, int ystride, int acc) {
@@ -240,10 +241,12 @@ kernel void gemm_q4k(global const uchar* QS, global const uchar* HD, int R, int 
     }
     GEMM_STORE
 }
+#endif /* NO_2D_BLOCK */
 
 /* Q6_K: the 32 values 128 n + 32 p .. + 31 of a block are one DPAS K step, their codes as signed bytes (code - 32);
    the two halves (16 values each) have their own scales, so each half is one DPAS with the other half's codes 0 */
 inline uint s6(uint v) { v ^= 0x20202020u; return v | ((v & 0x20202020u) * 6u); }
+#ifndef NO_2D_BLOCK   /* 16-wide matrix-unit kernel: not yet ported to the 8-wide DPAS of the Arc 140T (docs/dev/ARC140T-PORT-NOTES.md) */
 REQ __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void gemm_q6k(global const uchar* QL, global const uchar* QH, global const char* SC, global const ushort* D,
                      int R, int K, global const char* xq, global const float* xs, global const int* sx, int T,
@@ -283,6 +286,7 @@ kernel void gemm_q6k(global const uchar* QL, global const uchar* QH, global cons
     }
     GEMM_STORE
 }
+#endif /* NO_2D_BLOCK */
 
 /* ---------------------------------------------------------------- prompt products, bf16 matrix units
    The weights of 16 rows (lane = row) are dequantized to bf16 16 values at a time (w = d sc q - dmin mn; Q6_K:
@@ -295,6 +299,31 @@ kernel void gemm_q6k(global const uchar* QL, global const uchar* QH, global cons
 inline uint bfpair(float a, float b) {
     return (uint)intel_convert_bfloat16_as_ushort(a) | ((uint)intel_convert_bfloat16_as_ushort(b) << 16);
 }
+#ifdef NO_2D_BLOCK
+/* Xe-LPG+ (Arc 140T, PCI 0x7d51): DPAS is 8 wide and there is no 2-D block I/O (see ternary.cl gemm_ptq and
+   tools/arc140t/dpas8_map.py). A sub-group is 8 weight rows (lane = row); a work-group of 128 is 16 sub-groups = 128 rows,
+   the same grid as the 16-wide kernels. B (K values k0 .. k0 + 15 of the lane's row, bf16 pairs) is built as before; the
+   A tile of 8 tokens is a[m] = the K pair (2 lane, 2 lane + 1) of token row m: one sub-group block read of 8 uints per row. */
+#define REQB __attribute__((intel_reqd_sub_group_size(8)))
+#define BF_HEAD                                                                                                    \
+    const int l = get_sub_group_local_id(), sgx = get_group_id(1) * (get_local_size(0) / 8) + get_sub_group_id();  \
+    const int r = sgx * 8 + l, t0 = get_group_id(0) * BT, nb = K >> 8, rr = min(r, R - 1);                         \
+    if (sgx * 8 >= R) return;                                                                                      \
+    float8 C[BT / 8];                                                                                              \
+    for (int i = 0; i < BT / 8; i++) C[i] = (float8)0.f;
+#define BF_STEP(B, k0)                                                                                             \
+    {                                                                                                              \
+        for (int bi = 0; bi < BT / 8; bi++) {                                                                      \
+            int8 a;                                                                                                \
+            for (int bm = 0; bm < 8; bm++) {                                                                       \
+                const int bt = t0 + 8 * bi + bm;                   /* rows >= Tp read as 0, as the 2-D read does */ \
+                a[bm] = bt < Tp ? (int)intel_sub_group_block_read((global const uint*)(xb + (long)bt * K + (k0))) : 0; \
+            }                                                                                                      \
+            C[bi] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, B, C[bi]);                                         \
+        }                                                                                                          \
+    }
+#else
+#define REQB REQ
 #define BF_HEAD                                                                                                    \
     const int l = get_sub_group_local_id(), r = (get_group_id(1) * (get_local_size(0) / SGS) + get_sub_group_id()) \
         * 16 + l;                                                                                                  \
@@ -316,6 +345,7 @@ inline uint bfpair(float a, float b) {
             }                                                                                                      \
         }                                                                                                          \
     }
+#endif
 #define BF_STORE                                                                                                   \
     if (r < R)                                                                                                     \
         for (int i = 0; i < BT / 8; i++)                                                                           \
@@ -324,7 +354,7 @@ inline uint bfpair(float a, float b) {
                 if (t < T) { global float* o = y + (long)t * ystride + r; *o = acc ? *o + C[i][m] : C[i][m]; }    \
             }
 
-REQ __attribute__((reqd_work_group_size(128, 1, 1)))
+REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void gemmb_q4k(global const uchar* QS, global const uchar* HD, int R, int K, global const ushort* xb, int Tp,
                       int T, global float* y, int ystride, int acc) {
     BF_HEAD
@@ -353,7 +383,7 @@ kernel void gemmb_q4k(global const uchar* QS, global const uchar* HD, int R, int
     BF_STORE
 }
 
-REQ __attribute__((reqd_work_group_size(128, 1, 1)))
+REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void gemmb_q6k(global const uchar* QL, global const uchar* QH, global const char* SC, global const ushort* D,
                       int R, int K, global const ushort* xb, int Tp, int T, global float* y, int ystride, int acc) {
     BF_HEAD
@@ -419,6 +449,7 @@ kernel void k_tobf16(global const float* x, long n, global ushort* xb) {
             *o = acc ? *o + A[t] : A[t];                                                                           \
         }
 
+#ifndef NO_2D_BLOCK   /* 16-wide matrix-unit kernel: not yet ported to the 8-wide DPAS of the Arc 140T (docs/dev/ARC140T-PORT-NOTES.md) */
 REQ kernel void gemmi_q4k(global const uchar* QS, global const uchar* HD, int R, int K, global const char* xq, int Tp,
                           global const float* xs, global const int* sx, int T, global float* y, int ystride, int acc) {
     GI_HEAD
@@ -460,7 +491,9 @@ REQ kernel void gemmi_q4k(global const uchar* QS, global const uchar* HD, int R,
     }
     GI_STORE
 }
+#endif /* NO_2D_BLOCK */
 
+#ifndef NO_2D_BLOCK   /* 16-wide matrix-unit kernel: not yet ported to the 8-wide DPAS of the Arc 140T (docs/dev/ARC140T-PORT-NOTES.md) */
 REQ kernel void gemmi_q6k(global const uchar* QL, global const uchar* QH, global const char* SC, global const ushort* D,
                           int R, int K, global const char* xq, int Tp, global const float* xs, global const int* sx,
                           int T, global float* y, int ystride, int acc) {
@@ -499,6 +532,7 @@ REQ kernel void gemmi_q6k(global const uchar* QL, global const uchar* QH, global
     }
     GI_STORE
 }
+#endif /* NO_2D_BLOCK */
 
 /* ---------------------------------------------------------------- bf16 prompt products without float dequantization
    gemmc_q4k / gemmc_q6k: the B operand is built by integer ops only: the bf16 bits 0x4300 | q are exactly 128 + q
@@ -531,6 +565,7 @@ REQ kernel void k_sum16(global const ushort* xb, int T, int K, int Tp, global fl
 /* the activation sums of tokens t0 + 8 i .. + 7 for the 16-value group g */
 #define S16(i, g) vload8(0, ST + (long)(g) * Tp + t0 + 8 * (i))
 
+#ifndef NO_2D_BLOCK   /* 16-wide matrix-unit kernel: not yet ported to the 8-wide DPAS of the Arc 140T (docs/dev/ARC140T-PORT-NOTES.md) */
 REQ __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void gemmc_q4k(global const uchar* QS, global const uchar* HD, int R, int K, global const ushort* xb, int Tp,
                       int T, global const float* ST, global float* y, int ystride, int acc) {
@@ -564,7 +599,9 @@ kernel void gemmc_q4k(global const uchar* QS, global const uchar* HD, int R, int
     }
     BF_STORE
 }
+#endif /* NO_2D_BLOCK */
 
+#ifndef NO_2D_BLOCK   /* 16-wide matrix-unit kernel: not yet ported to the 8-wide DPAS of the Arc 140T (docs/dev/ARC140T-PORT-NOTES.md) */
 REQ __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void gemmc_q6k(global const uchar* QL, global const uchar* QH, global const char* SC, global const ushort* D,
                       int R, int K, global const ushort* xb, int Tp, int T, global const float* ST, global float* y,
@@ -598,6 +635,7 @@ kernel void gemmc_q6k(global const uchar* QL, global const uchar* QH, global con
     }
     BF_STORE
 }
+#endif /* NO_2D_BLOCK */
 
 /* ---------------------------------------------------------------- gemmd: prompt products with shared dequantization
    gemmb dequantizes each weight tile once per 64-token tile, so a 256-token chunk dequantizes every weight 4 times.
@@ -690,6 +728,7 @@ kernel void k_ksum(global const float* part, int ns, int T, int R, global float*
     *o = acc ? *o + v : v;
 }
 
+#ifndef NO_2D_BLOCK   /* 16-wide matrix-unit kernel: not yet ported to the 8-wide DPAS of the Arc 140T (docs/dev/ARC140T-PORT-NOTES.md) */
 REQ __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void gemmd_q4k(global const uchar* QS, global const uchar* HD, int R, int K, global const ushort* xb, int Tp,
                       int T, global float* y, int ystride, int acc, global float* part,
@@ -716,7 +755,9 @@ kernel void gemmd_q4k(global const uchar* QS, global const uchar* HD, int R, int
     GD_STORE
     KS_FIX(8)
 }
+#endif /* NO_2D_BLOCK */
 
+#ifndef NO_2D_BLOCK   /* 16-wide matrix-unit kernel: not yet ported to the 8-wide DPAS of the Arc 140T (docs/dev/ARC140T-PORT-NOTES.md) */
 REQ __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void gemmd_q6k(global const uchar* QL, global const uchar* QH, global const char* SC, global const ushort* D,
                       int R, int K, global const ushort* xb, int Tp, int T, global float* y, int ystride, int acc,
@@ -747,6 +788,7 @@ kernel void gemmd_q6k(global const uchar* QL, global const uchar* QH, global con
     GD_STORE
     KS_FIX(8)
 }
+#endif /* NO_2D_BLOCK */
 
 /* ---------------------------------------------------------------- gemmbk: gemmb with split-K
    the few-row matrices (5,120 rows: 160 work-groups at T 256) get more work-groups: grid dimension 2 = split, each
@@ -761,6 +803,7 @@ kernel void gemmd_q6k(global const uchar* QL, global const uchar* QH, global con
                 else { global float* o = y + (long)t * ystride + r; *o = acc ? *o + C[i][m] : C[i][m]; }           \
             }
 
+#ifndef NO_2D_BLOCK   /* 16-wide matrix-unit kernel: not yet ported to the 8-wide DPAS of the Arc 140T (docs/dev/ARC140T-PORT-NOTES.md) */
 REQ __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void gemmbk_q4k(global const uchar* QS, global const uchar* HD, int R, int K, global const ushort* xb, int Tp,
                       int T, global float* y, int ystride, int acc,
@@ -793,7 +836,9 @@ kernel void gemmbk_q4k(global const uchar* QS, global const uchar* HD, int R, in
     BK_STORE
     KS_FIX(BT / 8)
 }
+#endif /* NO_2D_BLOCK */
 
+#ifndef NO_2D_BLOCK   /* 16-wide matrix-unit kernel: not yet ported to the 8-wide DPAS of the Arc 140T (docs/dev/ARC140T-PORT-NOTES.md) */
 REQ __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void gemmbk_q6k(global const uchar* QL, global const uchar* QH, global const char* SC, global const ushort* D,
                       int R, int K, global const ushort* xb, int Tp, int T, global float* y, int ystride, int acc,
@@ -827,12 +872,14 @@ kernel void gemmbk_q6k(global const uchar* QL, global const uchar* QH, global co
     BK_STORE
     KS_FIX(BT / 8)
 }
+#endif /* NO_2D_BLOCK */
 
 /* ---------------------------------------------------------------- bf16 x bf16 prompt products (the dequantize-once path)
    y [T][R] (+)= x [T][K] . W [R][K]^T with W already unpacked to bf16 in the DPAS B layout: Wp [K / 2][R] 32-bit words,
    word (kp, n) = W[n][2 kp] | W[n][2 kp + 1] << 16, so a plain 2-D block read of 8 x 16 words is one B operand (lane =
    row). Sub-group tile: 32 tokens x 64 rows (4 x 4 DPAS tiles; built with the large register file); work-group
    8 sub-groups = 64 tokens x 256 rows: grid ((T + 63) / 64, (R + 255) / 256), local 128. */
+#ifndef NO_2D_BLOCK   /* 16-wide matrix-unit kernel: not yet ported to the 8-wide DPAS of the Arc 140T (docs/dev/ARC140T-PORT-NOTES.md) */
 REQ __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void gemm_bf16(global const uint* Wp, int R, int K, global const ushort* xb, int Tp, int T, global float* y,
                       int ystride, int acc) {
@@ -864,6 +911,7 @@ kernel void gemm_bf16(global const uint* Wp, int R, int K, global const ushort* 
             }
     }
 }
+#endif /* NO_2D_BLOCK */
 
 /* fill n 32-bit words with pseudo-random bf16 pairs of small values (timing runs) */
 kernel void k_fillbf(global uint* w, long n, uint seed) {

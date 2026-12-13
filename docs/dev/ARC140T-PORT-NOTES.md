@@ -68,6 +68,20 @@ Speed of the first SIMD8 gemm_ptq is only 0.2-0.3 TFLOPS (naive; optimize later:
 IMPLICATION for the rest: every kernel using the SIMD16 DPAS form (attn.cl, kq.cl, moe.cl, qwen4*.cl) needs a SIMD8 rewrite like this one,
 not only the 2-D block reads. Same method: probe layout, write `#ifdef NO_2D_BLOCK` variant, run its card test.
 
+## Port step 2: kq.cl (gemmb DONE, rest guarded; verified on the card 2026-12-13)
+- kq.cl now COMPILES for 0x7d51 with -DNO_2D_BLOCK. The decode kernels (k_quant256, gemv_q4k/q6k, k_sx32, ...) use dot-product
+  instructions, not DPAS, and are untouched. NOT YET TESTED on the card: no existing test isolates them (q4test --card does, with qwen4.cl).
+- PORTED: `gemmb_q4k`, `gemmb_q6k` (bf16 prompt products). Under NO_2D_BLOCK: `REQB` = sub-group size 8, `BF_HEAD`/`BF_STEP` rebuilt as in
+  ternary.cl gemm_ptq (sub-group = 8 weight rows, A tile = 8 token rows x one sub-group block read of 8 uints, `rows >= Tp` read 0). B
+  construction is per-lane and unchanged. Grid unchanged ((T+BT-1)/BT, (R+127)/128), local 128.
+  Test: `python -m kindi.arc.gemmsweep --make /opt/gs` then `--data /opt/gs`: gemmb_Q4_K rel_err 1.85e-3, gemmb_Q6_K 1.69e-3 (test tol 1e-2),
+  ok at BT 64 / 96 / 128. Speed 0.5-0.7 TFLOPS at BT 64 (BT 96/128 are slower here: keep BT 64).
+- GUARDED OUT (`#ifndef NO_2D_BLOCK`, absent on this GPU until ported): gemm_q4k, gemm_q6k (int8 DPAS, 16-wide), gemmi_*, gemmc_*, gemmd_*,
+  gemmbk_*, gemm_bf16. The host must not select them for 0x7d51 (host-side selection is NOT yet patched). Port order suggestion:
+  gemm_bf16 (used by q4test gemm_bf16), then the int8 gemm_q4k/q6k via the SIMD8 `intel_sub_group_i8_u8_matrix_mad_k32` (probe its layout first
+  with a dpas8_map-style script), then gemmc/gemmd/gemmbk/gemmi (optimizations of the above: only if needed).
+- Remaining files with the SIMD16 DPAS / 2-D reads: attn.cl, moe.cl, qwen4.cl, qwen4p.cl.
+
 ## Kernel facts (for the port)
 - 2-D block reads: 16 uses in attn.cl (7), kq.cl (6), moe.cl (1), ternary.cl (1). Replace with plain/`intel_sub_group_block_read*`.
 - DPAS builtins: f16 k16 (29), bf16 k16 (13), i8 k32 (8). On Alchemist-generation XMX the DPAS sub-group width is 8, the kernels use 16
