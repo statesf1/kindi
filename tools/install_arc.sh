@@ -2,7 +2,7 @@
 # Kindi on an Intel Arc (Xe2, Battlemage) card: native install (no container). install.sh calls this for --gpu arc,
 # and for an Arc card when no NVIDIA or AMD card runs Kindi; it also runs on its own.
 #
-#   bash tools/install_arc.sh [--model a3b|ornith|inkling|qwen38-27b|qwen4] [--dir DIR] [--port N] [--card renderD128]
+#   bash tools/install_arc.sh [--model a3b|ornith|inkling|qwen38-27b|qwen4|bonsai-2b|bonsai-4b|bonsai-9b] [--dir DIR] [--port N] [--card renderD128]
 #                             [--name kindi-arc-NAME] [--ctx N]
 #                             [--no-mtp] [--no-service] [--skip-download] [--skip-verify] [--dry-run] [--yes] [--force]
 #
@@ -86,7 +86,28 @@ case "$MODEL_KEY" in
             exit 2
         fi
         ;;
-    *) echo "unknown model: $MODEL_KEY (a3b, ornith, inkling, qwen38-27b or qwen4)" >&2; exit 2;;
+    bonsai-2b)
+        # Ternary-Bonsai-2 (2B, prism-ml, ternary weights): runs on the Arc engine's 8-wide kernels, the only models
+        # that do on an Arrow Lake-H Arc 140T (0x7d51, memory shared with the system; tools/arc140t, docs/dev/ARC140T-PORT-NOTES.md)
+        TITLE="Ternary-Bonsai-2 2B"; MODEL_NAME=bonsai-2b; PORT_DEFAULT=8121; NEED_MIB=2500; CTX_UNDER32=8192; CTX_32=8192
+        URL=$HF/prism-ml/Ternary-Bonsai-2-2B-gguf/resolve/main/Ternary-Bonsai-2-2B-PTQ1_0.gguf
+        SHA=36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa; SIZE=429183456; MTP=0
+        ;;
+    bonsai-4b)
+        # Ternary-Bonsai-2 (4B, prism-ml, ternary weights): runs on the Arc engine's 8-wide kernels, the only models
+        # that do on an Arrow Lake-H Arc 140T (0x7d51, memory shared with the system; tools/arc140t, docs/dev/ARC140T-PORT-NOTES.md)
+        TITLE="Ternary-Bonsai-2 4B"; MODEL_NAME=bonsai-4b; PORT_DEFAULT=8122; NEED_MIB=3500; CTX_UNDER32=8192; CTX_32=8192
+        URL=$HF/prism-ml/Ternary-Bonsai-2-4B-gguf/resolve/main/Ternary-Bonsai-2-4B-PTQ1_0.gguf
+        SHA=56711263ec9a9ffeaa74a3a0e58dece8127cf9268404746c721113ca76994d60; SIZE=949549920; MTP=0
+        ;;
+    bonsai-9b)
+        # Ternary-Bonsai-2 (9B, prism-ml, ternary weights): runs on the Arc engine's 8-wide kernels, the only models
+        # that do on an Arrow Lake-H Arc 140T (0x7d51, memory shared with the system; tools/arc140t, docs/dev/ARC140T-PORT-NOTES.md)
+        TITLE="Ternary-Bonsai-2 9B"; MODEL_NAME=bonsai-9b; PORT_DEFAULT=8123; NEED_MIB=6000; CTX_UNDER32=8192; CTX_32=8192
+        URL=$HF/prism-ml/Ternary-Bonsai-2-9B-gguf/resolve/main/Ternary-Bonsai-2-9B-PTQ1_0.gguf
+        SHA=3561df7ac7d26a71ffa991ac2db740b10841c3a350aa2676ccd3ff5d428b4e8b; SIZE=1997486976; MTP=0
+        ;;
+    *) echo "unknown model: $MODEL_KEY (a3b, ornith, inkling, qwen38-27b, qwen4, bonsai-2b, bonsai-4b or bonsai-9b)" >&2; exit 2;;
 esac
 EXTRA_URLS=("${EXTRA_URLS[@]+"${EXTRA_URLS[@]}"}"); EXTRA_SHAS=("${EXTRA_SHAS[@]+"${EXTRA_SHAS[@]}"}")
 EXTRA_SIZES=("${EXTRA_SIZES[@]+"${EXTRA_SIZES[@]}"}")
@@ -115,17 +136,32 @@ for d in /sys/class/drm/renderD*; do
     [ -e "$d" ] || continue
     [ "$(cat "$d/device/vendor" 2>/dev/null)" = 0x8086 ] || continue
     did=$(cat "$d/device/device" 2>/dev/null)
-    case "$did" in 0xe2??) ;; *) continue;; esac
+    case "$did" in 0xe2??|0x7d51) ;; *) continue;; esac
     if [ -z "$CARD" ] || [ "$CARD" = "$(basename "$d")" ]; then RENDER=$(basename "$d"); DID=$did; break; fi
 done
+WSL=0
+if [ -z "$RENDER" ] && [ -e /dev/dxg ]; then
+    # WSL2: the GPU is reached through /dev/dxg and Level Zero; /sys/class/drm has only a virtual device. The device id comes
+    # from KINDI_ARC_DID (install.ps1 sets it from the Windows PnP id) or from Level Zero (kindi/cards.py)
+    DID=${KINDI_ARC_DID:-$(python3 "$HERE/kindi/cards.py" --json 2>/dev/null | python3 -c 'import sys, json
+for g in json.load(sys.stdin).get("intel", []):
+    if g.get("verdict") == "arc": print(g["device_id"]); break' 2>/dev/null || true)}
+    case "$DID" in 0xe2??|0x7d51) RENDER=dxg; WSL=1;; *) DID="";; esac
+fi
 [ -n "$RENDER" ] || [ "${FAKE_ARC:-}" = "" ] || { RENDER=renderD128; DID=$FAKE_ARC; }   # dry-run tests in a container
-[ -n "$RENDER" ] || die "no Intel Arc B-series card (device id 0xe2xx) here$([ -n "$CARD" ] && echo " as $CARD"); the Arc engine needs Xe2 (Battlemage)"
+[ -n "$RENDER" ] || die "no Intel Arc B-series card (device id 0xe2xx) or Arc 140T (0x7d51) here$([ -n "$CARD" ] && echo " as $CARD"); the Arc engine needs Xe2 (Battlemage) or an Arrow Lake-H Arc 140T"
+IGPU=0; [ "$DID" != 0x7d51 ] || IGPU=1
+case "$MODEL_KEY" in
+    bonsai-*) ;;
+    *) [ $IGPU = 0 ] || die "$TITLE does not run on the Arc 140T yet (only the ternary Bonsai models do: --model bonsai-2b, bonsai-4b or bonsai-9b)";;
+esac
 case "$DID" in
     0xe20b) CARDNAME="Arc B580 (BMG-G21)"; VRAM_MIB=12288;; 0xe20c) CARDNAME="Arc B570 (BMG-G21)"; VRAM_MIB=10240;;
     0xe211) CARDNAME="Arc Pro B60 (BMG-G21)"; VRAM_MIB=24576;; 0xe212) CARDNAME="Arc Pro B50"; VRAM_MIB=16384;;
-    0xe223) CARDNAME="Arc Pro B70 (BMG-G31)"; VRAM_MIB=32768;; *) CARDNAME="Intel GPU $DID";;
+    0xe223) CARDNAME="Arc Pro B70 (BMG-G31)"; VRAM_MIB=32768;; 0x7d51) CARDNAME="Arc 140T (Arrow Lake-H, shared memory)";; *) CARDNAME="Intel GPU $DID";;
 esac
-say "card: $CARDNAME ($DID, /dev/dri/$RENDER): $([ "$DID" = 0xe223 ] && echo tested || echo "kernel builds provided, untested")"
+if [ $WSL = 1 ]; then CARDPATH=/dev/dxg; else CARDPATH=/dev/dri/$RENDER; fi
+say "card: $CARDNAME ($DID, $CARDPATH): $({ [ "$DID" = 0xe223 ] || [ "$DID" = 0x7d51 ]; } && echo tested || echo "kernel builds provided, untested")"
 if [ -n "$VRAM_MIB" ] && [ "$VRAM_MIB" -lt "$NEED_MIB" ]; then
     die "$TITLE needs about $((NEED_MIB / 1024)) GB of card memory; the $CARDNAME has $((VRAM_MIB / 1024)) GB"
 fi
@@ -133,7 +169,7 @@ ARC_CTX=$CTX                # --ctx wins; else the size that fits this card (the
 if [ -z "$ARC_CTX" ] && [ -n "$VRAM_MIB" ] && [ "$VRAM_MIB" -lt 32768 ]; then ARC_CTX=${CTX_UNDER32:-}
 elif [ -z "$ARC_CTX" ]; then ARC_CTX=${CTX_32:-}; fi
 [ -z "$ARC_CTX" ] || say "context: $ARC_CTX tokens on this card (KINDI_CTX in the service$([ -n "$CTX" ] && echo ", from --ctx"))"
-if [ -e "/dev/dri/$RENDER" ] && ! { [ -r "/dev/dri/$RENDER" ] && [ -w "/dev/dri/$RENDER" ]; }; then
+if [ $WSL = 0 ] && [ -e "/dev/dri/$RENDER" ] && ! { [ -r "/dev/dri/$RENDER" ] && [ -w "/dev/dri/$RENDER" ]; }; then
     msg="this user cannot open /dev/dri/$RENDER: add it to the render group (sudo usermod -aG render ${USER:-$(id -un)}), log in again, and run this again"
     [ $DRY = 1 ] && say "[dry-run] warning: $msg" || die "$msg"
 fi
@@ -185,7 +221,7 @@ if ! ze_ok; then
     ze_ok || [ $DRY = 1 ] || die "the Level Zero loader, libze_intel_gpu$([ $NEED_OCLOC = 1 ] && echo " or ocloc") is still missing"
 fi
 KV=$(uname -r | awk -F. '{print $1 * 100 + $2}')
-[ "${KV:-0}" -ge 611 ] || say "warning: Linux $(uname -r): Battlemage cards need Linux 6.11 or newer with the xe driver (Ubuntu 24.04: sudo apt-get install linux-generic-hwe-24.04, then reboot)"
+[ "${KV:-0}" -ge 611 ] || [ $IGPU = 1 ] || say "warning: Linux $(uname -r): Battlemage cards need Linux 6.11 or newer with the xe driver (Ubuntu 24.04: sudo apt-get install linux-generic-hwe-24.04, then reboot)"
 RAM_GB=$(awk '/MemTotal/ {printf "%d", $2 / 1048576}' /proc/meminfo)
 mkdir -p "$DIR/model" 2>/dev/null || true
 FREE_GB=$(df -BG --output=avail "$DIR" 2>/dev/null | tail -1 | tr -dc 0-9)
@@ -196,6 +232,10 @@ AVAIL_GB=$(awk '/MemAvailable/ {printf "%d", $2 / 1048576}' /proc/meminfo)
 say "RAM ${RAM_GB} GB (${AVAIL_GB} GB available); ${DIR}: ${FREE_GB:-?} GB free"
 [ "$AVAIL_GB" -ge 16 ] || say "warning: loading repacks the weights through host memory; 16 GB of free RAM or more is recommended"
 [ $DOWNLOAD = 0 ] || [ -f "$GGUF.sha256-ok" ] || [ "${FREE_GB:-0}" -ge $NEED_GB ] || die "need about ${NEED_GB} GB free in ${DIR}, have ${FREE_GB:-?} GB"
+
+if [ $IGPU = 1 ]; then   # Intel's runtime of 2026 (26.x) is needed: Ubuntu 24.04's own (23.43) lacks the matrix extension and 0x7d51 in ocloc
+    say "Arc 140T: needs the Intel compute runtime 26.x and its IGC (the PPA above carries it; on WSL2 Intel's GitHub release .debs also work, tools/arc140t/install-intel-runtime-wsl.sh)"
+fi
 
 # ---- 2. the Python environment
 VENV=$DIR/venv

@@ -279,6 +279,54 @@ INTEL_NAMES = {0xe20b: ("Intel Arc B580", 12288), 0xe20c: ("Intel Arc B570", 102
                0xe211: ("Intel Arc Pro B60", 24576), 0xe212: ("Intel Arc Pro B50", 16384),
                0xe223: ("Intel Arc Pro B70", 32768)}
 INTEL_TESTED = {0xe223}
+# GPUs that run the Arc engine's 8-wide kernels (-DNO_2D_BLOCK, no Xe2): 0x7d51 = Arc 140T (Arrow Lake-H iGPU, Xe-LPG+ with
+# XMX; shares system memory, so no fixed VRAM). Keep in step with kindi/arc/ze.py NO_2D_BLOCK_IDS.
+INTEL_NAMES[0x7d51] = ("Intel Arc 140T (Arrow Lake-H)", None)
+INTEL_8WIDE = {0x7d51}
+INTEL_8WIDE_TESTED = {0x7d51}
+
+
+def _ze_intel_gpus():
+    """the Intel GPUs that Level Zero sees (device ids), for WSL2: there /sys/class/drm has only a virtual vgem device and the
+    GPU is reached through /dev/dxg. ctypes only (this file has no third-party imports); [] without the loader"""
+    import ctypes
+    try:
+        lib = ctypes.CDLL(os.environ.get("KINDI_ZE_LIB", "libze_loader.so.1"))
+    except OSError:
+        return []
+    P, U32 = ctypes.c_void_p, ctypes.c_uint32
+
+    class Props(ctypes.Structure):          # ze_device_properties_t (kindi/arc/ze.py _DevProps)
+        _fields_ = [("stype", ctypes.c_int), ("pNext", P), ("type", ctypes.c_int), ("vendorId", U32),
+                    ("deviceId", U32), ("flags", U32), ("subdeviceId", U32), ("coreClockRate", U32),
+                    ("maxMemAllocSize", ctypes.c_uint64), ("maxHardwareContexts", U32),
+                    ("maxCommandQueuePriority", U32), ("numThreadsPerEU", U32), ("physicalEUSimdWidth", U32),
+                    ("numEUsPerSubslice", U32), ("numSubslicesPerSlice", U32), ("numSlices", U32),
+                    ("timerResolution", ctypes.c_uint64), ("timestampValidBits", U32),
+                    ("kernelTimestampValidBits", U32), ("uuid", ctypes.c_uint8 * 16), ("name", ctypes.c_char * 256)]
+    out = []
+    try:
+        if lib.zeInit(U32(1)) != 0:
+            return []
+        nd = U32(0)
+        if lib.zeDriverGet(ctypes.byref(nd), None) != 0 or not nd.value:
+            return []
+        drivers = (P * nd.value)()
+        lib.zeDriverGet(ctypes.byref(nd), drivers)
+        for drv in drivers:
+            nv = U32(0)
+            if lib.zeDeviceGet(P(drv), ctypes.byref(nv), None) != 0 or not nv.value:
+                continue
+            devs = (P * nv.value)()
+            lib.zeDeviceGet(P(drv), ctypes.byref(nv), devs)
+            for dv in devs:
+                pr = Props()
+                pr.stype = 0x3
+                if lib.zeDeviceGetProperties(P(dv), ctypes.byref(pr)) == 0 and pr.type == 1 and pr.vendorId == 0x8086:
+                    out.append((pr.deviceId, pr.name.decode(errors="replace"), pr.maxMemAllocSize))
+    except (OSError, ValueError, AttributeError):
+        return []
+    return out
 
 
 def intel_cards(root="/sys/class/drm"):
@@ -298,6 +346,8 @@ def intel_cards(root="/sys/class/drm"):
         if 0xe200 <= did <= 0xe2ff:
             ok, why = True, "Xe2 (Battlemage), Arc engine (preview: kindi arc)" + (
                 "" if did in INTEL_TESTED else "; untested device id")
+        elif did in INTEL_8WIDE:
+            ok, why = True, "Xe-LPG+ integrated GPU (XMX), Arc engine with the 8-wide kernels (preview: kindi arc; Ternary-Bonsai)"
         elif 0x5690 <= did <= 0x56ff:
             ok, why = False, "Arc A-series (Alchemist): the Arc engine needs Xe2 (Battlemage) 2-D block reads"
         else:
@@ -306,6 +356,18 @@ def intel_cards(root="/sys/class/drm"):
                     "device_id": "0x%04x" % did, "vram_mib": mib, "free_mib": None, "driver": drv,
                     "render": "/dev/dri/" + os.path.basename(d), "bus": os.path.basename(os.path.realpath(dv)),
                     "sm": None, "verdict": "arc" if ok else "no", "why": why})
+    if not out and os.path.exists("/dev/dxg") and root == "/sys/class/drm":      # WSL2: Level Zero sees the GPU, sysfs does not
+        for did, zname, maxalloc in _ze_intel_gpus():
+            if did in INTEL_8WIDE:
+                ok, why = True, "Xe-LPG+ integrated GPU (XMX) through WSL2, Arc engine with the 8-wide kernels (preview: kindi arc; Ternary-Bonsai)"
+            elif 0xe200 <= did <= 0xe2ff:
+                ok, why = False, "Xe2 (Battlemage) through WSL2: the Arc engine is installed for native Linux only"
+            else:
+                ok, why = False, "integrated or unknown Intel GPU"
+            name, mib = INTEL_NAMES.get(did, (None, None))
+            out.append({"index": len(out), "vendor": "intel", "name": name or zname or "Intel GPU 0x%04x" % did,
+                        "device_id": "0x%04x" % did, "vram_mib": mib, "free_mib": None, "driver": "wsl2 (Level Zero)",
+                        "render": "/dev/dxg", "bus": None, "sm": None, "verdict": "arc" if ok else "no", "why": why})
     return out
 
 

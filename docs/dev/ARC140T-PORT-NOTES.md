@@ -157,3 +157,17 @@ k_fa_merge, k_fa_pmerge, k_kt needed no change. Design (comment block in attn.cl
 3. Patch WSL2 detection (/dev/dxg) in install_arc.sh and cards.py.
 4. Separate: fix or bypass the CUDA download for the CPU image (fallback path).
 5. Expectation: iGPU shares ~100 GB/s system memory; token generation may not beat 16 CPU threads by much. Benchmark both.
+
+## Step 5: host and install side (detection, model choice, installers)
+
+- `kindi/cards.py`: `INTEL_NAMES[0x7d51]`, `INTEL_8WIDE`; under WSL2 (sysfs shows only vgem) a stdlib-only ctypes Level Zero
+  probe (`_ze_intel_gpus`) lists the GPU, verdict `arc`. Tested in the Kindi distro: `python3 kindi/cards.py` shows
+  "Intel Arc 140T (Arrow Lake-H) 0x7d51 ... wsl2 (Level Zero) supported".
+- `tools/install_arc.sh`: accepts 0x7d51 (sysfs or WSL2 `/dev/dxg`; id from `KINDI_ARC_DID` or cards.py), skips the render-group and
+  kernel 6.11 checks there, adds `--model bonsai-2b|4b|9b` (ctx 8192, ports 8121-8123), refuses the 16-wide models (a3b, ornith,
+  inkling, qwen38-27b, qwen4) on 0x7d51. Tested in WSL: venv from scratch, pack, `kindi verify` -> PASS bonsai-2b (43 s)
+  with `--no-service --yes`. The runtime install step (PPA) was NOT exercised on WSL2: the distro already had Intel's 26.x debs
+  (`tools/arc140t/install-intel-runtime-wsl.sh`).
+- `install.sh`: 0x7d51 recognised; WSL2 id via `KINDI_ARC_DID`; `--gpu arc` default model bonsai-2b on this GPU/WSL2.
+- `install.ps1`: detects `VEN_8086&DEV_7D51`; with no NVIDIA/AMD it adds `--gpu arc` and skips the Docker setup (the Arc engine has no
+  container; the stock CPU image build, with its CUDA download, is never reached). Only parse-checked, not run end to end.

@@ -574,20 +574,25 @@ for d in /sys/class/drm/renderD*; do
   case "$did" in
     0xe2??) info "Intel GPU $(basename "$d") (${did}, Xe2 Battlemage): the Arc engine runs on it (--gpu arc)$([ "$did" = 0xe223 ] || echo "; this device id is not yet tested")"
             ARC_DID=${ARC_DID:-$did} ;;
+    0x7d51) info "Intel GPU $(basename "$d") (${did}, Arc 140T, Arrow Lake-H): the Arc engine runs the ternary Bonsai models on it (--gpu arc)"
+            ARC_DID=${ARC_DID:-$did} ;;
     0x56??) info "Intel GPU $(basename "$d") (${did}, Arc A-series): not supported (the Arc engine needs Xe2 Battlemage)" ;;
     *) info "Intel GPU $(basename "$d") (${did}): integrated graphics, not used by Kindi" ;;
   esac
 done
+if [ -z "${ARC_DID:-}" ] && [ -e /dev/dxg ]; then   # WSL2: no sysfs ids; the Windows side passes the PCI id, else ask Level Zero
+  case "${KINDI_ARC_DID:-}" in 0x7d51|0xe2??) ARC_DID=$KINDI_ARC_DID; info "Intel GPU ${KINDI_ARC_DID} through WSL2 (/dev/dxg): the Arc engine runs on it (--gpu arc)" ;; esac
+fi
 if [ "$GPU" = auto ] && [ -n "${ARC_DID:-}" ] && [ "$NG" = 0 ] && [ "$NA" = 0 ]; then
   GPU=arc; info "no NVIDIA or AMD card runs Kindi here: the Intel Arc card is used (--gpu cpu for the CPU engine)"
 fi
 if [ "$GPU" = arc ]; then   # the Arc engine runs natively (no container): tools/install_arc.sh does the rest
-  [ -n "${ARC_DID:-}" ] || [ "$DRY" = 1 ] || die "--gpu arc: no Intel Arc B-series card (device id 0xe2xx) here"
+  [ -n "${ARC_DID:-}" ] || [ "$DRY" = 1 ] || [ -e /dev/dxg ] || die "--gpu arc: no Intel Arc B-series card (device id 0xe2xx) or Arc 140T (0x7d51) here"
   if [ "$MODEL" = auto ]; then   # the largest model that the card holds (A3B needs about 23 GB, the others about 20 GB)
-    case "${ARC_DID:-}" in 0xe223) MODEL=a3b ;; *) MODEL=qwen38-27b ;; esac
+    case "${ARC_DID:-}" in 0xe223) MODEL=a3b ;; 0x7d51) MODEL=bonsai-2b ;; "") [ -e /dev/dxg ] && MODEL=bonsai-2b || MODEL=qwen38-27b ;; *) MODEL=qwen38-27b ;; esac
   fi
-  case "$MODEL" in a3b|ornith|inkling|qwen38-27b|qwen4) ;;
-    *) die "--gpu arc runs --model a3b, ornith, inkling, qwen38-27b or qwen4 (not ${MODEL})" ;; esac
+  case "$MODEL" in a3b|ornith|inkling|qwen38-27b|qwen4|bonsai-2b|bonsai-4b|bonsai-9b) ;;
+    *) die "--gpu arc runs --model a3b, ornith, inkling, qwen38-27b, qwen4, bonsai-2b, bonsai-4b or bonsai-9b (not ${MODEL})" ;; esac
   step "Kindi on the Intel Arc card (native install)" "tools/install_arc.sh: the Intel compute runtime, a Python environment, the model, the gate and a systemd user service."
   src_dir
   [ -f "$SRC/tools/install_arc.sh" ] || die "the Kindi source in ${SRC} has no tools/install_arc.sh (Kindi 1.0 or later is needed for --gpu arc)"
