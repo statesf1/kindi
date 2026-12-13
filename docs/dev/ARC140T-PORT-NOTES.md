@@ -83,7 +83,16 @@ not only the 2-D block reads. Same method: probe layout, write `#ifdef NO_2D_BLO
   Perf headroom is large (peak XMX is far higher): each K step does 32 block reads + 32 loads per 16 DPAS; try wider/shared-local-memory loads.
   Note: gemmsweep.py --data unconditionally asks for gemmi_q4k, so it ends with zeKernelCreate 0x78000011 (invalid kernel name) on this GPU: expected
   until gemmi is ported; the host must never request a guarded-out kernel on 0x7d51.
-- GUARDED OUT (`#ifndef NO_2D_BLOCK`, absent on this GPU until ported): gemm_q4k, gemm_q6k (int8 DPAS, 16-wide), gemmi_*, gemmc_*, gemmd_*,
+- PORTED (iteration 1, passed first time): `gemm_q4k` (int8 activations x Q4_K). SIMD8 int8 DPAS layout, verified exact vs numpy with
+  tools/arc140t/dpas8i_probe.py: `intel_sub_group_i8_u8_matrix_mad_k32(int8 a, uint8 b, int8 c)` (and `i8_i8` with `int8 b`) at sub-group 8:
+  C 8x8 += A 8x32 B 32x8; a[v] of lane l = signed K bytes 4l..4l+3 of token row v; b[v] of lane n = K bytes 4v..4v+3 of weight row n;
+  c[m] of lane n = C[row m][col n]. gemm_q4k: sub-group = 8 weight rows x GT=32 tokens; 16 sub-groups per work-group = 16 rows x 256 tokens
+  (sub-group s: rows 16 gx + 8 (s&1), token block s>>1), so the launch ((R+15)/16, (T+255)/256), local 128 is unchanged. A tile = one block
+  read of 8 uints per token row (32 bytes); B = the existing lo/hi nibble uint8s. Like the 16-wide kernel it reads whole 32-token tiles (xq/sx/xs
+  need padding rows to a multiple of 256 tokens: the test allocates that). Test: `python3 tools/arc140t/test_gemm_q4k.py` -> rel_err 1e-7,
+  ok on (200,5120,70) (205,2048,300) (16,256,1) (131,1024,33); 1.1 TOPS (int8) on gate/up, 0.85 on down.
+- HOST NOTE: qwen35.py uses gemmi_* (GI=32) by default; set KINDI_ARC_GI=0 to use gemm_q4k/gemm_q6k until gemmi is ported to 8-wide.
+- GUARDED OUT (`#ifndef NO_2D_BLOCK`, absent on this GPU until ported): gemm_q6k (int8 DPAS, 16-wide), gemmi_*, gemmc_*, gemmd_*,
   gemmbk_*. The host must not select them for 0x7d51 (host-side selection is NOT yet patched). Port order suggestion:
   the int8 gemm_q4k/q6k via the SIMD8 `intel_sub_group_i8_u8_matrix_mad_k32` (probe its layout first
   with a dpas8_map-style script), then gemmc/gemmd/gemmbk/gemmi (optimizations of the above: only if needed).
