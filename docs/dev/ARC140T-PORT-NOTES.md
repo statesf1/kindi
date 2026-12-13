@@ -1,0 +1,66 @@
+# Kindi on Intel Arc 140T (Arrow Lake-H iGPU) under WSL2: port notes
+
+Purpose: a record of everything needed to recreate this work from scratch if the port succeeds. Update as you go.
+Started 2026-12-13.
+
+## Machine
+- Dell Pro Max, Windows 11 Enterprise build 26200, 16 threads, 31 GB RAM (WSL VM gets 15 GB by default).
+- GPU: Intel Arc 140T (16GB shared), PCI `VEN_8086&DEV_7D51` (Arrow Lake-H, Xe-LPG+). User-supplied specs: 8 Xe-cores, 128 XMX engines.
+- Corporate network: `developer.download.nvidia.com` was unreachable from the Kindi distro (wget exit 4) -> the stock CPU image build failed at the CUDA 10.2 download. Not yet diagnosed (TLS inspection or block).
+
+## Upstream
+- Repo: https://github.com/ahtx/kindi (tag v1.0.0, commit 6167884...). AGPL-3.0; see LICENSE / COMMERCIAL-LICENSE.md.
+- Local clone used for analysis: scratchpad `.../scratchpad/kindi-src` (re-clone: `git clone --depth 1 https://github.com/ahtx/kindi.git`).
+- The installers: `install.ps1` (Windows -> WSL2 distro "Kindi"), `install.sh` (Linux), `tools/install_arc.sh` (native Arc engine, no Docker).
+- Windows PowerShell options use ONE dash. `--gpu arc` is wrong; pass Linux options as `-LinuxArgs '--gpu arc'`.
+
+## Why stock Kindi does not run on this GPU
+- `install.sh:575`, `kindi/cards.py:276-304`, `tools/install_arc.sh:112-128`, `kindi/arc/ze.py:129 (IP map)` accept only Xe2 Battlemage
+  discrete cards (device id 0xe2xx). 0x7d51 -> "integrated or unknown".
+- Arc engine = `kindi/arc/`: Level Zero via ctypes + OpenCL C kernels (`*.cl`) compiled with `ocloc`. Uses `SGS 16` everywhere.
+- The CPU profile still builds a CUDA 10.2 image (docker/Dockerfile), regardless of GPU.
+- install_arc.sh and cards.py find GPUs via /sys/class/drm/renderD*; under WSL2 the GPU is /dev/dxg (but /dev/dri/renderD128 also exists).
+
+## Feasibility spike (WSL distro "Kindi", Ubuntu 24.04)
+Packages installed in the Kindi distro: `intel-ocloc intel-opencl-icd libze-intel-gpu1 libze1 clinfo` (Ubuntu 24.04 versions, 23.43.27642).
+- `/dev/dxg` present; `clinfo -l` -> `Intel(R) OpenCL Graphics / Intel(R) Graphics [0x7d51]`. GPU IS reachable from WSL2.
+- Device exposes cl_intel_subgroups, _short/_char/_long, cl_intel_required_subgroup_size, cl_intel_subgroup_local_block_io,
+  cl_intel_dot_accumulate, cl_khr_integer_dot_product, USM. It does NOT list cl_intel_subgroup_matrix_multiply_accumulate or
+  cl_intel_subgroup_2d_block_io (with the 23.43 driver).
+- ocloc 23.43 does not know `-device 0x7d51` ("Cannot get HW Info"). Use a NEWER ocloc.
+- Compile tests (ocloc, no -q to see errors; options `-cl-std=CL3.0 -I DIR -DMAXQ=8 -DKT -DBT=96 -DGI=32`):
+  - `-device mtl-p`: gdn.cl and ikattn.cl compile (no matrix instructions). ternary, attn, kq, moe, qwen4, qwen4p, qwen35 FAIL:
+    undeclared `intel_sub_group_*_matrix_mad_*`, `intel_sub_group_2d_block_read_*`, `intel_convert_bfloat16_as_ushort`.
+  - `-device acm-g10` (control, XMX target): matrix_mad builtins RESOLVE; only `2d_block_read*` fail.
+- Gotchas: calling wsl.exe from Git Bash mangles quotes/paths. Write a .sh file and run
+  `MSYS_NO_PATHCONV=1 wsl.exe -d Kindi -u root -- bash /mnt/c/...path.../script.sh`.
+
+## Spike part 2: current Intel runtime (the decisive result)
+Installed in the Kindi distro from Intel GitHub releases (sha256 verified against ww44.sum), debs kept in /opt/intel-debs:
+- intel/compute-runtime 26.44.40734.8: intel-ocloc, intel-opencl-icd, libze-intel-gpu1, libigdgmm12 22.10.2
+- intel/intel-graphics-compiler v2.43.9: intel-igc-core-2, intel-igc-opencl-2 (file names `..._2.43.9+23453_amd64.deb`)
+  `apt-get install -y ./libigdgmm12*.deb ./intel-igc-core-2*.deb ./intel-igc-opencl-2*.deb ./intel-ocloc*.deb ./intel-opencl-icd*.deb ./libze-intel-gpu1*.deb`
+- Results: clinfo still lists `Intel(R) Graphics [0x7d51]` (driver 26.44.40734.8, 128 compute units, 16.4 GiB, sub-group sizes 8/16/32).
+  Driver NOW advertises cl_intel_subgroup_matrix_multiply_accumulate and cl_intel_bfloat16_conversions (XMX confirmed usable).
+  No cl_intel_subgroup_2d_block_io. ocloc auto-detects `0x7d51` as `arl-h-a0`; `-device arl-h` also valid.
+- Kernels vs ocloc 26.44 for 0x7d51 (work dir /opt/cl, copies of kindi/arc/*.cl):
+  - compile as-is: qwen35.cl, gdn.cl, ikattn.cl
+  - fail ONLY on `intel_sub_group_2d_block_read*` (undeclared): ternary, attn, kq, moe, qwen4, qwen4p.
+  - With the 2-D reads stubbed to no-ops (scratchpad stub2d.h prepended to each .cl), ALL six compile to a binary at SGS 16 with the
+    matrix_mad builtins. => the DPAS/sub-group-16 worry did not materialize at compile time. Runtime CORRECTNESS is still untested.
+- `ocloc compile` has no `-include`; prepend the stub text to a copy of the file instead.
+
+## Kernel facts (for the port)
+- 2-D block reads: 16 uses in attn.cl (7), kq.cl (6), moe.cl (1), ternary.cl (1). Replace with plain/`intel_sub_group_block_read*`.
+- DPAS builtins: f16 k16 (29), bf16 k16 (13), i8 k32 (8). On Alchemist-generation XMX the DPAS sub-group width is 8, the kernels use 16
+  (Xe2 width) -> layouts may need rework. UNVERIFIED for Arrow Lake: test with a newer ocloc.
+- Reference/verification tests exist: kindi/arc/ktest.py, q4test.py, reftaps.py, ref.py, probe.py.
+
+## Decision log / next steps
+1. [done] Current compute-runtime + ocloc installed; kernels compile for 0x7d51 except for the 2-D block reads (see part 2).
+2. [next] Replace the 16 `intel_sub_group_2d_block_read*` calls (attn.cl 7, kq.cl 6, moe.cl 1, ternary.cl 1) with plain / sub-group block loads that
+   reproduce the same register layouts (16b_32r16x1c = 32 rows x 16 cols of 16-bit, 'transform' = VNNI-packed, 'transpose' = transposed 32b).
+   Validate each kernel against its reference (ktest.py, q4test.py, reftaps.py). Then add 0x7d51 to ze.IP (ip `arl-h`), cards.py INTEL_NAMES, install scripts.
+3. Patch WSL2 detection (/dev/dxg) in install_arc.sh and cards.py.
+4. Separate: fix or bypass the CUDA download for the CPU image (fallback path).
+5. Expectation: iGPU shares ~100 GB/s system memory; token generation may not beat 16 CPU threads by much. Benchmark both.
