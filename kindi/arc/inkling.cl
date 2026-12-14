@@ -317,7 +317,7 @@ kernel void ik_tobf16(global const float* x, long n, global ushort* xb) {
             for (int m = 0; m < 8; m++)                                                                            \
                 if (8 * i + m < n) Y[(long)plist[t0 + 8 * i + m] * ystride + r] = C[i][m] * (SCL);
 
-REQ __attribute__((reqd_work_group_size(128, 1, 1)))
+REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void ik_gemmg_nv(global const uchar* SC0, global const uchar* QB0, int R, int K, global const int* tiles,
                         global const int* plist, global const ushort* xg, global float* Y, int ystride,
                         global const float* ESC) {
@@ -343,7 +343,7 @@ kernel void ik_gemmg_nv(global const uchar* SC0, global const uchar* QB0, int R,
     IG_STORE(ESC ? ESC[ex] : 1.f)
 }
 
-REQ __attribute__((reqd_work_group_size(128, 1, 1)))
+REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void ik_gemmg_q5k(global const uchar* W0, int R, int K, global const int* tiles, global const int* plist,
                          global const ushort* xg, global float* Y, int ystride) {
     MG_HEAD
@@ -374,7 +374,7 @@ kernel void ik_gemmg_q5k(global const uchar* W0, int R, int K, global const int*
     IG_STORE(1.f)
 }
 
-REQ __attribute__((reqd_work_group_size(128, 1, 1)))
+REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void ik_gemmg_q80(global const char* QS0, global const ushort* D0, int R, int K, global const int* tiles,
                          global const int* plist, global const ushort* xg, global float* Y, int ystride) {
     MG_HEAD

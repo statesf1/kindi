@@ -86,6 +86,52 @@ inline int8 ptq_b(const uchar* q, int s) {
     return B;
 }
 
+#ifdef NO_2D_BLOCK
+/* gemm_ptq for GPUs whose DPAS is 8 wide and that have no 2-D block I/O: Xe-LPG+ (Arc 140T, Arrow Lake-H, PCI 0x7d51),
+   built with -DNO_2D_BLOCK (ze.build_options). The 8-wide form of the builtin (measured by tools/arc140t/dpas8_map.py):
+   C 8x8 += A 8x16 B 16x8 with b[v] of lane n = the K pair (2v, 2v + 1) of column n (as above) and a[v] of lane l = the K
+   pair (2l, 2l + 1) of row v: one sub-group block read of 8 uints per row of the token tile. A sub-group is 8 weight
+   rows (lane = row), a work-group of 128 is 16 sub-groups: the grid is the same as for the 16-wide kernel. */
+__attribute__((intel_reqd_sub_group_size(8))) __attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void gemm_ptq(global const uchar* W, int R, int K, global const ushort* xb, int Tp, int T,
+                     global const float* ST, global float* y, int ystride, int acc) {
+    const int l = get_sub_group_local_id(), sg = get_group_id(1) * (get_local_size(0) / 8) + get_sub_group_id();
+    const int r = sg * 8 + l, t0 = get_group_id(0) * BT, nb = K / 128, rr = min(r, R - 1);
+    if (sg * 8 >= R) return;
+    float8 C[BT / 8];
+    for (int i = 0; i < BT / 8; i++) C[i] = (float8)0.f;
+    global const uchar* w = W + (long)rr * nb * PB;
+    for (int b = 0; b < nb; b++, w += PB) {
+        uchar q[PB];
+        const uint4 u0 = vload4(0, (global const uint*)w);
+        const uint2 u1 = vload2(2, (global const uint*)w);
+        const uint u2 = ((global const uint*)w)[6];
+        uint uu[7] = {u0.s0, u0.s1, u0.s2, u0.s3, u1.s0, u1.s1, u2};
+        for (int k = 0; k < PB; k++) q[k] = (uchar)(uu[k >> 2] >> (8 * (k & 3)));
+        const float d = h2f((ushort)(q[26] | (q[27] << 8)));
+        float8 TM[BT / 8];
+        for (int i = 0; i < BT / 8; i++) TM[i] = (float8)0.f;
+        for (int s = 0; s < 8; s++) {
+            const int8 B = ptq_b(q, s);
+            for (int i = 0; i < BT / 8; i++) {
+                int8 a;
+                for (int m = 0; m < 8; m++) {
+                    const int t = t0 + 8 * i + m;                  /* rows >= Tp read as 0, as the 2-D block read does */
+                    a[m] = t < Tp ? (int)intel_sub_group_block_read((global const uint*)(xb + (long)t * K + 128 * b + 16 * s)) : 0;
+                }
+                TM[i] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, B, TM[i]);
+            }
+        }
+        for (int i = 0; i < BT / 8; i++) C[i] += d * (TM[i] - 129.f * vload8(0, ST + (long)b * Tp + t0 + 8 * i));
+    }
+    if (r < R)
+        for (int i = 0; i < BT / 8; i++)
+            for (int m = 0; m < 8; m++) {
+                const int t = t0 + 8 * i + m;
+                if (t < T) { global float* o = y + (long)t * ystride + r; *o = acc ? *o + C[i][m] : C[i][m]; }
+            }
+}
+#else
 REQ __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void gemm_ptq(global const uchar* W, int R, int K, global const ushort* xb, int Tp, int T,
                      global const float* ST, global float* y, int ystride, int acc) {
@@ -127,6 +173,7 @@ kernel void gemm_ptq(global const uchar* W, int R, int K, global const ushort* x
                 if (t < T) { global float* o = y + (long)t * ystride + r; *o = acc ? *o + C[i][m] : C[i][m]; }
             }
 }
+#endif
 
 /* ---------------------------------------------------------------- the rest of the ternary graph
    k_had: per token and block of HB values (HB a power of 2 <= 4096): y = H (s . x) / sqrt(HB) (post = 0, the
