@@ -47,6 +47,62 @@ inline float m_sig(float x) { return 1.f / (1.f + exp(-x)); }
 Q80(1) Q80(2) Q80(3) Q80(4) Q80(5) Q80(6) Q80(8)
 
 /* Q8_0 prompt product on bf16 activations (the matrix units, the kq.cl gemmb tiles): w = d * q */
+#ifdef NO_2D_BLOCK
+/* Xe-LPG+: the BT x 64 tile of activations of a K chunk is staged once per work-group in local memory (the 16 sub-groups of 8 weight
+   rows share it; read from the cache by each sub-group alone it was the cost of the kernel, see ik_gemmg_nv in inkling.cl) */
+REQB __attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void gemmb_q80(global const char* QS, global const ushort* D, int R, int K, global const ushort* xb, int Tp,
+                      int T, global float* y, int ystride, int acc) {
+    local uint sA[BT * 32];
+    const int l = get_sub_group_local_id(), sgx = get_group_id(1) * (get_local_size(0) / 8) + get_sub_group_id();
+    const int r = sgx * 8 + l, t0 = get_group_id(0) * BT, nb = K >> 8, rr = min(r, R - 1), tid = get_local_id(0);
+    float8 C[BT / 8];
+    for (int i = 0; i < BT / 8; i++) C[i] = (float8)0.f;
+    for (int sb = 0; sb < nb; sb++) {
+        global const uint* q = (global const uint*)(QS + (long)rr * K + 256 * sb);
+        for (int jj = 0; jj < 4; jj++) {                         /* 64 K values: j = 2 jj, 2 jj + 1 */
+            barrier(CLK_LOCAL_MEM_FENCE);
+            {
+                const int ar = tid >> 1, ah = tid & 1, bt = t0 + ar;   /* BT = 64 rows, 2 work-items of 16 words each */
+                uint8 v0 = (uint8)0, v1 = (uint8)0;
+                if (bt < Tp) {
+                    global const uint* p = (global const uint*)(xb + (long)bt * K + 256 * sb + 64 * jj) + 16 * ah;
+                    v0 = vload8(0, p);
+                    v1 = vload8(1, p);
+                }
+                vstore8(v0, 0, sA + ar * 32 + 16 * ah);
+                vstore8(v1, 1, sA + ar * 32 + 16 * ah);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (int jj2 = 0; jj2 < 2; jj2++) {
+                const int j = 2 * jj + jj2;
+                const float a = h2f(D[(long)rr * (K >> 5) + 8 * sb + j]);
+                for (int ks = 0; ks < 2; ks++) {
+                    const uint4 w = vload4(0, q + 8 * j + 4 * ks);
+                    int8 B;
+                    for (int i = 0; i < 8; i++) {
+                        const int v = (int)(w[i >> 1] >> (16 * (i & 1)));
+                        B[i] = (int)bfpair((float)(char)(v & 255) * a, (float)(char)((v >> 8) & 255) * a);
+                    }
+                    const int st = 2 * jj2 + ks;                  /* 16 K step of the 64 K chunk */
+                    #pragma unroll
+                    for (int bi = 0; bi < BT / 8; bi++) {
+                        int8 av;
+                        for (int bm = 0; bm < 8; bm++) av[bm] = (int)sA[(8 * bi + bm) * 32 + 8 * st + l];
+                        C[bi] = intel_sub_group_bf16_bf16_matrix_mad_k16(av, B, C[bi]);
+                    }
+                }
+            }
+        }
+    }
+    if (r < R)
+        for (int i = 0; i < BT / 8; i++)
+            for (int m = 0; m < 8; m++) {
+                const int t = t0 + 8 * i + m;
+                if (t < T) { global float* o = y + (long)t * ystride + r; *o = acc ? *o + C[i][m] : C[i][m]; }
+            }
+}
+#else
 REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void gemmb_q80(global const char* QS, global const ushort* D, int R, int K, global const ushort* xb, int Tp,
                       int T, global float* y, int ystride, int acc) {
@@ -68,6 +124,7 @@ kernel void gemmb_q80(global const char* QS, global const ushort* D, int R, int 
     }
     BF_STORE
 }
+#endif
 
 /* ---------------------------------------------------------------- router
    y [T][ystride] = W [R][K] . x [T][K], fp32; one sub-group per row (the router and the shared-expert gate row) */

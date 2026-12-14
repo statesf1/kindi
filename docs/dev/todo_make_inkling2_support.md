@@ -137,3 +137,11 @@ size 16; the Bonsai gemv kernels already run that way), so it needs no change, o
 - Prefill T=64: whole 1865 ms. `ik_gemmg_nv` 852 ms (43%, 88 x 9.7 ms), `gemmb_q80` 753 ms (38%, 288 x 2.6 ms), `ik_attn_pf` 198 ms (10%),
   `ik_gemmg_q5k` 47 ms (2%).
 - Targets, in order: ik_nv_pairs (bandwidth bound: bytes read per call vs ~60-90 GB/s), gemmb_q80 + ik_gemmg_nv (DPAS tiling / SLM reuse), ik_attn_pf.
+
+### Tuning results (branch arc140t-perf)
+- ik_nv_pairs: SWAR FP4 decode + packed dot products: 734 -> 393 us/call; decode 113 -> ~90 ms/token (11 tok/s).
+- ik_gemmg_nv, gemmb_q80 (8-wide): the A (activation) tile staged once per work-group in local memory instead of every sub-group re-reading it
+  (found by ablation: removing the A reads took the kernel from 12 to 1.7 ms; the B dequantization was not the cost).
+  T=256 chunk: ik_gemmg_nv 35.7 -> 6.7 ms/call, gemmb_q80 4.8 -> 0.74 ms/call, whole call 5.8 s -> 2.1 s.
+  Gate: pf path 527/528 (long case 1,456 tokens 16.5 s = 88 tok/s prefill, was 38), dec path 523/528, 0 hard misses.
+- Next: the same staging in ik_gemmg_q5k / ik_gemmg_q80 / the shared MG_STEP and BF_STEP macros (moe_gemmg_*, gemmb_q4k/q6k, gemm_bf16), ik_attn_pf, ik_q80_1.
