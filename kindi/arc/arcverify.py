@@ -19,6 +19,9 @@ TIE = 0.35
 REFS = {"qwen3.8-27b": "reference-qwen38-27b.jsonl", "qwen36-35b-a3b": "reference-qwen36-35b-a3b.jsonl",
         "ornith-1.5-35b-a3b": "reference-ornith-1.5-35b-a3b.jsonl", "inkling-2-mini": "reference-inkling2-mini.json",
         "qwen4-35b-a3b": "reference-qwen4-35b-a3b.jsonl"}
+BONSAI_REFS = {"bonsai-2b": "reference.json", "bonsai-4b": "reference-4b.json", "bonsai-9b": "reference-9b.json",
+               "bonsai-27b": "reference-27b.json", "bonsai25-27b": "reference-bonsai25-27b.json"}
+REFS.update(BONSAI_REFS)
 
 
 def run(cfg, man, log=print):
@@ -28,7 +31,12 @@ def run(cfg, man, log=print):
         return 2
     path, ref = man["model_path"], os.path.join(HERE, REFS[mid])
     t0 = time.time()
-    if mid == "inkling-2-mini":
+    if mid in BONSAI_REFS:                  # Ternary-Bonsai: kindi/arc/bonsairun.py gate (its 3,014-id row needs ctx 4096+)
+        from . import bonsai as B
+        from .bonsairun import gate as bgate
+        m = B.Model(path, ctx=8192, log=log)
+        ok = bgate(m, ref, TIE, log=log)
+    elif mid == "inkling-2-mini":
         from . import inkling as I
         from .inkrun import gate
         m = I.Model(path, ctx=4096, log=log)

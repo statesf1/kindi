@@ -33,14 +33,19 @@ class ArcEngine(object):
     def __init__(self, path, ctx, log=print, model=None):
         if model is None:
             from ..gguf import GGUF
-            arch = GGUF(path).kv.get("general.architecture")
-            if arch == "qwen35moe":                                          # Qwen3.6-35B-A3B, Ornith-1.5 (MoE)
+            kv = GGUF(path).kv
+            arch = kv.get("general.architecture")
+            if arch == "qwen35" and "prism.hadamard.block_size" in kv:      # Ternary-Bonsai (PTQ1_0 + Hadamard rotation)
+                from .bonsai import Model
+                model = Model(path, ctx=ctx, log=log)
+            elif arch == "qwen35moe":                                          # Qwen3.6-35B-A3B, Ornith-1.5 (MoE)
                 from .qwen35moe import Model                                 # (the A3B MTP head: mtpq8.py's file)
             elif arch == "qwen4exp":                                         # Qwen4-35B-A3B (kindi/arc/qwen4.py)
                 from .qwen4 import Model
             else:
                 from .qwen35 import Model
-            model = Model(path, ctx=ctx, log=log)
+            if model is None:
+                model = Model(path, ctx=ctx, log=log)
         self.m = model
         self.ctx = model.ctx
         self.cp = _NumpyCP
@@ -197,7 +202,8 @@ class ArcBackend(LightningBackend):
 
     def _read(self, ids):
         s = getattr(self, "_samp", None) or {}
-        self.eng.spec = KD > 0 and float(s.get("temperature", 1.0)) <= 0 and float(s.get("rp", 1.0)) <= 1.0
+        self.eng.spec = (KD > 0 and bool(self.eng.m.mtp) and float(s.get("temperature", 1.0)) <= 0
+                         and float(s.get("rp", 1.0)) <= 1.0)      # (Ternary-Bonsai has no MTP head: plain decode)
         return LightningBackend._read(self, ids)
 
 
@@ -212,7 +218,11 @@ def pack(argv):
     kv = GGUF(path).kv
     arch = kv.get("general.architecture")
     backend, model_id = "kindi_arc", None
-    if arch == "qwen35":
+    if arch == "qwen35" and "prism.hadamard.block_size" in kv:          # Ternary-Bonsai: the id from the catalog's file names
+        from ..catalog import MODELS
+        model_id = next((k for k, e in MODELS.items() if e["file"] == os.path.basename(path) and k.startswith("bonsai")),
+                        None)
+    elif arch == "qwen35":
         main_layers = int(kv.get("qwen35.block_count") or 0) - int(kv.get("qwen35.nextn_predict_layers") or 0)
         if kv.get("qwen35.embedding_length") == 5120 and main_layers == 64:
             model_id = "qwen3.8-27b"
@@ -225,9 +235,9 @@ def pack(argv):
     elif arch == "qwen4exp" and kv.get("qwen4exp.embedding_length") == 2048 and kv.get("qwen4exp.expert_count") == 256:
         model_id = "qwen4-35b-a3b"                    # Qwen4-35B-A3B (kindi/arc/qwen4.py; the first file of the 3)
     if model_id is None:
-        raise SystemExit("kindi arc pack: the Arc engine runs Qwen3.8-27B (qwen35, 64 layers), Qwen3.6-35B-A3B / "
-                         "Ornith-1.5 (qwen35moe), Qwen4-35B-A3B (qwen4exp) and Inkling 2 Mini (inkling2_loop) GGUF "
-                         "files")
+        raise SystemExit("kindi arc pack: the Arc engine runs Qwen3.8-27B (qwen35, 64 layers), Ternary-Bonsai (the "
+                         "catalog's files), Qwen3.6-35B-A3B / Ornith-1.5 (qwen35moe), Qwen4-35B-A3B (qwen4exp) and "
+                         "Inkling 2 Mini (inkling2_loop) GGUF files")
     os.makedirs(out, exist_ok=True)
     from .. import __version__
     man = {"kindi_version": __version__, "backend": backend, "model": kv.get("general.name"),

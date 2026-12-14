@@ -258,7 +258,7 @@ function Test-Pc {
   Ok "$($cs.NumberOfLogicalProcessors) CPU threads, $($script:WinRamGB) GB RAM, $free GB free on $drv"
   if ($free -lt 40) { Note "Kindi needs about 15-40 GB on $drv for Linux, Docker, the models and their packs (free: $free GB). Use -DistroDir to put it on another drive." }
 
-  $script:HasNvidia = $false; $script:HasAmd = $false
+  $script:HasNvidia = $false; $script:HasAmd = $false; $script:HasArc140 = $false
   foreach ($g in (Get-CimInstance Win32_VideoController)) {
     if ($g.Name -match 'NVIDIA') {
       $v = Get-NvidiaVersion $g.DriverVersion
@@ -268,11 +268,14 @@ function Test-Pc {
     } elseif ($g.Name -match 'AMD|Radeon') {
       $script:HasAmd = $true
       Note "$($g.Name): Kindi's AMD engine needs the Linux amdgpu compute driver (/dev/kfd), which WSL2 does not provide. On Windows, Kindi uses the CPU engine on this GPU. Native Linux gives the AMD GPU speed."
+    } elseif ($g.PNPDeviceID -match 'VEN_8086&DEV_7D51') {   # Arc 140T (Arrow Lake-H): the Arc engine runs the ternary Bonsai models through /dev/dxg
+      $script:HasArc140 = $true
+      Ok "$($g.Name) (0x7d51): Kindi's Arc engine runs the ternary Bonsai models on it (native build, no Docker; see docs/dev/ARC140T-PORT-NOTES.md)"
     } elseif ($g.Name -notmatch 'Microsoft|Remote|Virtual|Parsec|Basic') {
       Say "$($g.Name): not used by Kindi"
     }
   }
-  if (-not $script:HasNvidia -and -not $script:HasAmd) { Say 'no NVIDIA GPU: Kindi uses the CPU engine' }
+  if (-not $script:HasNvidia -and -not $script:HasAmd -and -not $script:HasArc140) { Say 'no NVIDIA GPU: Kindi uses the CPU engine' }
 
   $script:Proxy = Get-KindiProxy
   if ($script:Proxy) {
@@ -548,7 +551,7 @@ function Set-WslMemory {
 function Select-DockerMode {
   $dd = (Test-Path (Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'))
   $m = $DockerMode
-  if ($m -eq 'auto') { if ($dd) { $m = 'desktop' } else { $m = 'engine' } }
+  if ($m -eq 'auto') { if ($dd) { $m = 'desktop' } elseif ($script:HasArc140 -and -not $script:HasNvidia -and -not $script:HasAmd -and ($LinuxArgs -notmatch '--gpu\s+cpu')) { $m = 'skip' } else { $m = 'engine' } }   # the Arc engine runs without Docker
   $script:Mode = $m
   switch ($m) {
     'desktop' { Ok 'Docker Desktop is installed: Kindi uses it (its WSL integration). No second Docker is installed.' }
@@ -632,6 +635,7 @@ function Invoke-LinuxInstaller($st) {
     $src = Invoke-Wsl @('-d', $Distro, '-u', 'root', '--exec', 'wslpath', '-a', (Resolve-Path $InstallShPath).Path) -Capture
   }
   $la = @(); if ($LinuxArgs) { $la = @($LinuxArgs.Trim() -split '\s+') }
+  if ($script:HasArc140 -and -not $script:HasNvidia -and -not $script:HasAmd -and ($la -notcontains '--gpu')) { $la += @('--gpu', 'arc') }   # Arc 140T only: the Arc engine, not the CPU image
   if ($script:Bridge) { $la += '--with-bridge' } else { $la += '--no-bridge' }   # this installer asked already
   if ($Yes -and ($la -notcontains '--yes') -and ($la -notcontains '-y') -and ($la -notcontains '--auto')) { $la += '--yes' }
   if ($DryRun -and ($la -notcontains '--dry-run')) { $la += '--dry-run' }

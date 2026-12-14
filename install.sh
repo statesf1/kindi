@@ -546,13 +546,6 @@ for k in $(seq 0 $((NA - 1))); do
   case "${AGFX[$k]}" in gfx1030|gfx1103|gfx1151|gfx1152|gfx1201) nm="" ;; *) nm=" (not yet measured with Kindi; the Radeon PRO W6800, 780M, 840M, 8060S and AI PRO R9700 are)" ;; esac
   ok "AMD GPU ${k}: ${ANAME[$k]}, ${AGFX[$k]}, ${AMEM[$k]} MiB usable${nm}"
 done
-if [ "$IS_WSL" = 1 ] && [ "$NA" = 0 ] && [ "$NG" = 0 ]; then
-  info "WSL2: no GPU that Kindi can use is visible here, so Kindi uses the CPU engine (an AMD GPU cannot be used in WSL2: its engine needs /dev/kfd)"
-elif [ "$NA" = 0 ] && lspci -n 2>/dev/null | grep -E ' 03(00|80): 1002:' >/dev/null; then
-  warn "an AMD GPU is in this machine, but its compute driver is not active (no /sys/class/kfd): Kindi cannot use it"
-  info "the amdgpu kernel driver ships with Linux; a kernel 6.2 or newer and the package linux-firmware are needed"
-fi
-
 src_dir() {
   if [ -n "$SOURCE" ] && [ -d "$SOURCE" ]; then SRC="$SOURCE"; return 0; fi
   SRC="$DIR/src-${KINDI_VERSION}"
@@ -574,20 +567,42 @@ for d in /sys/class/drm/renderD*; do
   case "$did" in
     0xe2??) info "Intel GPU $(basename "$d") (${did}, Xe2 Battlemage): the Arc engine runs on it (--gpu arc)$([ "$did" = 0xe223 ] || echo "; this device id is not yet tested")"
             ARC_DID=${ARC_DID:-$did} ;;
+    0x7d51) info "Intel GPU $(basename "$d") (${did}, Arc 140T, Arrow Lake-H): the Arc engine runs the ternary Bonsai models on it (--gpu arc)"
+            ARC_DID=${ARC_DID:-$did} ;;
     0x56??) info "Intel GPU $(basename "$d") (${did}, Arc A-series): not supported (the Arc engine needs Xe2 Battlemage)" ;;
     *) info "Intel GPU $(basename "$d") (${did}): integrated graphics, not used by Kindi" ;;
   esac
 done
+if [ -z "${ARC_DID:-}" ] && [ -e /dev/dxg ]; then   # WSL2: no sysfs ids; the Windows side passes the PCI id, else ask Level Zero
+  WDID=${KINDI_ARC_DID:-}
+  if [ -z "$WDID" ] && [ "$GPU" != cpu ] && [ "$NG" = 0 ] && [ "$NA" = 0 ] && command -v python3 >/dev/null; then
+    # the Level Zero probe in kindi/cards.py (stdlib only): needs the Kindi source, which the install fetches anyway
+    { src_dir; } >/dev/null 2>&1 || true
+    [ -f "${SRC:-/nonexistent}/kindi/cards.py" ] && WDID=$(python3 "$SRC/kindi/cards.py" --json 2>/dev/null | python3 -c 'import sys, json
+for g in json.load(sys.stdin).get("intel", []):
+    if g.get("verdict") == "arc": print(g["device_id"]); break' 2>/dev/null || true)
+  fi
+  case "$WDID" in 0x7d51|0xe2??) ARC_DID=$WDID; info "Intel GPU ${WDID} through WSL2 (/dev/dxg): the Arc engine runs on it (--gpu arc)" ;; esac
+fi
+if [ "$IS_WSL" = 1 ] && [ "$NA" = 0 ] && [ "$NG" = 0 ] && [ -n "${ARC_DID:-}" ] && [ "$GPU" != cpu ]; then
+  info "WSL2: no NVIDIA or AMD GPU; the Intel GPU is used through /dev/dxg by the Arc engine (below)"
+elif [ "$IS_WSL" = 1 ] && [ "$NA" = 0 ] && [ "$NG" = 0 ]; then
+  info "WSL2: no GPU that Kindi can use is visible here, so Kindi uses the CPU engine (an AMD GPU cannot be used in WSL2: its engine needs /dev/kfd)"
+elif [ "$NA" = 0 ] && lspci -n 2>/dev/null | grep -E ' 03(00|80): 1002:' >/dev/null; then
+  warn "an AMD GPU is in this machine, but its compute driver is not active (no /sys/class/kfd): Kindi cannot use it"
+  info "the amdgpu kernel driver ships with Linux; a kernel 6.2 or newer and the package linux-firmware are needed"
+fi
+
 if [ "$GPU" = auto ] && [ -n "${ARC_DID:-}" ] && [ "$NG" = 0 ] && [ "$NA" = 0 ]; then
   GPU=arc; info "no NVIDIA or AMD card runs Kindi here: the Intel Arc card is used (--gpu cpu for the CPU engine)"
 fi
 if [ "$GPU" = arc ]; then   # the Arc engine runs natively (no container): tools/install_arc.sh does the rest
-  [ -n "${ARC_DID:-}" ] || [ "$DRY" = 1 ] || die "--gpu arc: no Intel Arc B-series card (device id 0xe2xx) here"
+  [ -n "${ARC_DID:-}" ] || [ "$DRY" = 1 ] || [ -e /dev/dxg ] || die "--gpu arc: no Intel Arc B-series card (device id 0xe2xx) or Arc 140T (0x7d51) here"
   if [ "$MODEL" = auto ]; then   # the largest model that the card holds (A3B needs about 23 GB, the others about 20 GB)
-    case "${ARC_DID:-}" in 0xe223) MODEL=a3b ;; *) MODEL=qwen38-27b ;; esac
+    case "${ARC_DID:-}" in 0xe223) MODEL=a3b ;; 0x7d51) MODEL=bonsai-2b ;; "") [ -e /dev/dxg ] && MODEL=bonsai-2b || MODEL=qwen38-27b ;; *) MODEL=qwen38-27b ;; esac
   fi
-  case "$MODEL" in a3b|ornith|inkling|qwen38-27b|qwen4) ;;
-    *) die "--gpu arc runs --model a3b, ornith, inkling, qwen38-27b or qwen4 (not ${MODEL})" ;; esac
+  case "$MODEL" in a3b|ornith|inkling|qwen38-27b|qwen4|bonsai-2b|bonsai-4b|bonsai-9b) ;;
+    *) die "--gpu arc runs --model a3b, ornith, inkling, qwen38-27b, qwen4, bonsai-2b, bonsai-4b or bonsai-9b (not ${MODEL})" ;; esac
   step "Kindi on the Intel Arc card (native install)" "tools/install_arc.sh: the Intel compute runtime, a Python environment, the model, the gate and a systemd user service."
   src_dir
   [ -f "$SRC/tools/install_arc.sh" ] || die "the Kindi source in ${SRC} has no tools/install_arc.sh (Kindi 1.0 or later is needed for --gpu arc)"
