@@ -82,6 +82,16 @@ inline float ue4m3(uint x) {           /* x 0 .. 255 (bit 7 unused); 0x7F: NaN c
     const uint e = (x >> 3) & 15, m = x & 7;
     return e == 0 ? (float)m * 0x1p-10f : as_float(((e + 119u) << 23) | (m << 20));   /* 2^(e-8) (1 + m/8) */
 }
+/* sum of FP4(code) * x over 4 bytes: the low nibble of each byte of w is a code (sign bit 3, magnitude m = 0 .. 7 ->
+   0 1 2 3 4 6 8 12), x four int8. Byte-wise (no table lookups): mag = m + (m >= 4 ? 0, 1, 2, 5 for m = 4 .. 7 : 0)
+   with the extra from the bits of m; negative magnitudes go through a second dot product (no carries across bytes) */
+inline int fp4dot(uint w, uint x) {
+    const uint n = w & 0x0F0F0F0Fu, m = n & 0x07070707u, t0 = m & 0x01010101u, t1 = (m >> 1) & 0x01010101u,
+               a = (m >> 2) & 0x01010101u;
+    const uint mag = m + (((t0 + (t1 << 1) + ((t0 & t1) << 1))) & (a * 255u));
+    const uint neg = mag & (((n >> 3) & 0x01010101u) * 255u);
+    return dot_4x8packed_ss_int(mag ^ neg, x) - dot_4x8packed_ss_int(neg, x);
+}
 REQ kernel void ik_nv_pairs(global const uchar* SC0, global const uchar* QB0, int R, int K, global const int* ids,
                             int XR, global const float* ESC, global const char* XQ0, global const float* XS0,
                             global float* Y0, int ystride) {
@@ -100,15 +110,10 @@ REQ kernel void ik_nv_pairs(global const uchar* SC0, global const uchar* QB0, in
     for (int j = l >> 1; j < nb; j += 8) {
         const uint4 q = vload4(0, (global const uint*)(qb + 32 * j));
         const int k0 = 64 * j + 32 * hb;
-        const char16 x16 = vload16(0, xq + k0), y16 = vload16(0, xq + k0 + 16);
+        const uint4 xa = vload4(0, (global const uint*)(xq + k0)), ya = vload4(0, (global const uint*)(xq + k0 + 16));
         const uchar2 s2 = vload2(0, sc + 4 * j);
-        int I0 = 0, I1 = 0;
-        for (int k = 0; k < 8; k++) {
-            const uint b0 = ((k < 4 ? q.x : q.y) >> (8 * (k & 3))) & 255;      /* sub-block 2 hb */
-            const uint b1 = ((k < 4 ? q.z : q.w) >> (8 * (k & 3))) & 255;      /* sub-block 2 hb + 1 */
-            I0 += (int)FP4[b0 & 15] * (int)x16[k] + (int)FP4[b0 >> 4] * (int)x16[k + 8];
-            I1 += (int)FP4[b1 & 15] * (int)y16[k] + (int)FP4[b1 >> 4] * (int)y16[k + 8];
-        }
+        const int I0 = fp4dot(q.x, xa.s0) + fp4dot(q.y, xa.s1) + fp4dot(q.x >> 4, xa.s2) + fp4dot(q.y >> 4, xa.s3);
+        const int I1 = fp4dot(q.z, ya.s0) + fp4dot(q.w, ya.s1) + fp4dot(q.z >> 4, ya.s2) + fp4dot(q.w >> 4, ya.s3);
         A += ((float)I0 * ue4m3(s2.x) + (float)I1 * ue4m3(s2.y)) * xs[k0 >> 5];
     }
     A = sub_group_reduce_add(A);
