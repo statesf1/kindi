@@ -172,7 +172,7 @@ elif [ -z "$ARC_CTX" ]; then ARC_CTX=${CTX_32:-}; fi
 # reports 17.6 GB, less its reserve); KINDI_ARC_MEM_MB tells it what the probe measured (tools/arc140t/memprobe.py: 17 GiB allocations work)
 IGPU_MEM_MB=""
 if [ $IGPU = 1 ] && [ "$MODEL_KEY" = inkling ]; then
-    [ -n "$CTX" ] || ARC_CTX=4096
+    [ -n "$CTX" ] || ARC_CTX=16384   # 4,096 costs 17.1 GB, 16,384 17.6 GB (the 8 full-attention layers: ~32 KB per token); tested to position 16,000
     IGPU_MEM_MB=${KINDI_ARC_MEM_MB:-19000}
     say "Arc 140T: Inkling-2-Mini needs about 17 GB of the PC's 31 GB (shared with Windows): close other programs; context $ARC_CTX; KINDI_ARC_MEM_MB=$IGPU_MEM_MB"
 fi

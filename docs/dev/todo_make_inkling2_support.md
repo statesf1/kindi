@@ -149,3 +149,8 @@ size 16; the Bonsai gemv kernels already run that way), so it needs no change, o
   (QB = 2: 8.2 ms; a precomputed relative-bias table and an unrolled V loop made no difference). `QB_PF` in inkling.py must equal `QB` in ikattn.cl.
   Gate pf path: 1,456-token case 13 s (115 tok/s prefill). Remaining T=256 profile (1.47 s): ik_gemmg_nv 6.1 ms x 88, ik_attn_pf 4.9 x 48, gemmb_q80 0.69 x 288, ik_gemv_f32 0.55 x 240.
   A DPAS version of ik_attn_pf (as attn.cl k_fa_pf, fp16/bf16 Q) would be the next step there.
+
+## Context 16,384 on the Arc 140T (2026-12-14)
+- The model is trained for 1,048,576; the engine's cost is the KV of the 8 full-attention visits (~32 KB/token; the 40 sliding-window visits are a fixed ring). ctx 16384 = 17.57 GB on the card (4096 = 17.13), fits `KINDI_ARC_MEM_MB=19000` without fitctx reducing it (room for ~28K).
+- Test (`longctx.py`: the 1,456-token reference prompt repeated to 16,000 tokens, prefill, then the last 16 teacher-forced): prefill 117 tok/s (136 s for 15,984 tokens), 16/16 next tokens copy the repeated text at position 16,000 (needs the full layers beyond the 1,024 window), decode 117 ms at pos 16,000 (95 ms near 0).
+- `tools/install_arc.sh` now sets KINDI_CTX=16384 for the 140T + Inkling; the live service unit was changed to match.
