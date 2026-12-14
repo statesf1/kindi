@@ -47,7 +47,7 @@ inline float m_sig(float x) { return 1.f / (1.f + exp(-x)); }
 Q80(1) Q80(2) Q80(3) Q80(4) Q80(5) Q80(6) Q80(8)
 
 /* Q8_0 prompt product on bf16 activations (the matrix units, the kq.cl gemmb tiles): w = d * q */
-REQ __attribute__((reqd_work_group_size(128, 1, 1)))
+REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void gemmb_q80(global const char* QS, global const ushort* D, int R, int K, global const ushort* xb, int Tp,
                       int T, global float* y, int ystride, int acc) {
     BF_HEAD
@@ -191,6 +191,32 @@ kernel void k_moe_tiles(global const int* ids, int P, int E, global int* plist, 
 /* Y [pair][ystride] = W_e . x_pair for the pairs of tile get_group_id(0); x rows bf16 xb [rows][K], pair pr reads
    row pr / XR. One sub-group: 16 weight rows (lane = row) x the tile's pairs (BTE / 8 DPAS tiles of 8); the A tiles
    are read row by row (8 block reads each), so the pairs need not be adjacent in memory. */
+#ifdef NO_2D_BLOCK
+/* Xe-LPG+ (Arc 140T, 0x7d51): 8-wide DPAS (kq.cl BF_HEAD / BF_STEP, tools/arc140t/dpas8_map.py). A sub-group is 8 weight rows (lane = row),
+   a work-group of 128 is 16 sub-groups = the same 128 rows. a[m] = the K pair (2 lane, 2 lane + 1) of pair row m of the tile: one block
+   read of 8 uints from its (non-adjacent) row of xb. */
+#define ME_HEAD                                                                                                    \
+    const int l = get_sub_group_local_id();                                                                        \
+    const int tile = get_group_id(0);                                                                              \
+    if (tile >= tiles[0]) return;                                                                                  \
+    const int4 td = vload4(0, tiles + 4 + 4 * tile);                                                               \
+    const int ex = td.x, n = td.z;                                                                                 \
+    const int rb = (get_group_id(1) * (get_local_size(0) / 8) + get_sub_group_id()) * 8;                           \
+    if (rb >= R) return;                                                                                           \
+    const int r = rb + l, rr = min(r, R - 1), nb = K >> 8;                                                         \
+    global const int* pl = plist + td.y;                                                                           \
+    float8 C[BTE / 8];                                                                                             \
+    for (int i = 0; i < BTE / 8; i++) C[i] = (float8)0.f;
+#define ME_STEP(B, k0)                                                                                             \
+    for (int i = 0; i < BTE / 8; i++) {                                                                            \
+        if (8 * i >= n) break;                                                                                     \
+        int8 a;                                                                                                    \
+        for (int m = 0; m < 8; m++)                                                                                \
+            a[m] = (int)intel_sub_group_block_read((global const uint*)(                                           \
+                xb + (long)(pl[min(8 * i + m, n - 1)] / XR) * K + (k0)));                                          \
+        C[i] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, B, C[i]);                                               \
+    }
+#else
 #define ME_HEAD                                                                                                    \
     const int l = get_sub_group_local_id();                                                                        \
     const int tile = get_group_id(0);                                                                              \
@@ -212,13 +238,14 @@ kernel void k_moe_tiles(global const int* ids, int P, int E, global int* plist, 
                 xb + (long)(pl[min(8 * i + m, n - 1)] / XR) * K + (k0))));                                         \
         C[i] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, B, C[i]);                                               \
     }
+#endif
 #define ME_STORE                                                                                                   \
     if (r < R)                                                                                                     \
         for (int i = 0; i < BTE / 8; i++)                                                                          \
             for (int m = 0; m < 8; m++)                                                                            \
                 if (8 * i + m < n) Y[(long)pl[8 * i + m] * ystride + r] = C[i][m];
 
-REQ __attribute__((reqd_work_group_size(128, 1, 1)))
+REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void moe_gemmb_q4k(global const uchar* QS0, global const uchar* HD0, int R, int K, global const int* tiles,
                           global const int* plist, int XR, global const ushort* xb, global float* Y, int ystride) {
     ME_HEAD
@@ -250,7 +277,7 @@ kernel void moe_gemmb_q4k(global const uchar* QS0, global const uchar* HD0, int 
     ME_STORE
 }
 
-REQ __attribute__((reqd_work_group_size(128, 1, 1)))
+REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void moe_gemmb_q6k(global const uchar* QL0, global const uchar* QH0, global const char* SC0,
                           global const ushort* D0, int R, int K, global const int* tiles, global const int* plist,
                           int XR, global const ushort* xb, global float* Y, int ystride) {
@@ -286,7 +313,7 @@ kernel void moe_gemmb_q6k(global const uchar* QL0, global const uchar* QH0, glob
     ME_STORE
 }
 
-REQ __attribute__((reqd_work_group_size(128, 1, 1)))
+REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void moe_gemmb_q80(global const char* QS0, global const ushort* D0, int R, int K, global const int* tiles,
                           global const int* plist, int XR, global const ushort* xb, global float* Y, int ystride) {
     ME_HEAD

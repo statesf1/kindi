@@ -23,7 +23,7 @@ Branch `arc-140t-wsl2` (local `C:\Users\fossj1\Downloads\kindi-src`, fork `state
 ### 2. Port the Inkling kernels to the 8-wide path, tested per kernel (does not need the model to fit)
 - [x] Read `inkling.py`, `inkling.cl`, `ikattn.cl`, `moe.cl`: list below ("Kernel inventory").
 - [x] `moe.cl` MG_* family (`MG_HEAD`/`MG_STEP` 8-wide under `#ifdef NO_2D_BLOCK`, `moe_gemmg_*` and `ik_gemmg_*` use `REQB`): `iktest` PASS (all 4 gemmg + attention + decode kernels), `moetest` gemmg PASS (rel_err 4e-7..1e-6).
-- [ ] `moe.cl` ME_* family: `moe_gemmb_q4k/q6k/q80` and `gemmb_q80` (moetest FAILs them: rel_err ~1.0, as expected before the port). Test: `moetest.py`.
+- [x] (done, see Port log) `moe.cl` ME_* family: `moe_gemmb_q4k/q6k/q80` and `gemmb_q80` (moetest FAILs them: rel_err ~1.0, as expected before the port). Test: `moetest.py`.
 - [ ] `ikattn.cl` + `inkling.cl`: attention, loop/DSpark-free path first. Test: `iktest.py`.
 - [ ] Guard out kernels that are not ported (as done for gemmi/gemmc/gemmd/gemmbk) and make `inkling.py` select ported variants for 0x7d51.
 - [ ] After each kernel: commit + push + one line in the notes.
@@ -78,3 +78,6 @@ size 16; the Bonsai gemv kernels already run that way), so it needs no change, o
 - 2026-12-13 MG_STEP / moe_gemmg_* / ik_gemmg_*: 8-wide branch. `python -m kindi.arc.iktest --data DIR`: IKTEST PASS, 0 fails (incl. nvgu/nvdn/q5gu/q8dn_gemmg_T64 4e-7..1e-6,
   attn_swa/pf/full 4e-7). `moetest --data`: moe_gemmg_gu_q4k/q80 and down_d4/d6 PASS; still failing, not yet ported: gemmb_q80, moe_gemmb_gu_q4k, moe_gemmb_down_d4/d6, moe_gemmb_gu_q80 (rel_err ~1).
   Timings (untuned): ik gemmg T64 nv gu 15.7 ms, nv down 6.2 ms, q5k gu 11.4 ms, q8 down 5.1 ms.
+- 2026-12-13 ME_* family (`ME_HEAD`/`ME_STEP` 8-wide, `moe_gemmb_q4k/q6k/q80`) and `gemmb_q80` (its BF_* macros were already 8-wide; the kernel only needed `REQB`):
+  `moetest --data`: MOETEST PASS, 0 fails (gemmb_q80 5e-7, moe_gemmb gu_q4k 1e-6, down_d4/d6 4e-7, gu_q80 1e-6); `iktest`: PASS. All matrix kernels of moe.cl/inkling.cl/ikattn.cl now run on the 140T.
+  Next: step 3 (loader: slice tensors into buffers of at most 1 GiB; fit the 15.5 GiB Q4_K_M), then the Inkling engine run (`inkrun.py`) against the reference.
