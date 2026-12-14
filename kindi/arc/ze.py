@@ -126,7 +126,23 @@ def cache_dir():
 
 # the GPU IP of a device id, for the kernel binaries shipped with a release (ocloc's -device names). Tested: 0xe223.
 # The kernels need Xe2 (Battlemage): 2-D block I/O and the DPAS shapes; Alchemist (DG2) cards cannot run them.
-IP = {0xe223: "bmg-g31", 0xe20b: "bmg-g21", 0xe20c: "bmg-g21"}
+IP = {0xe223: "bmg-g31", 0xe20b: "bmg-g21", 0xe20c: "bmg-g21",
+      0x7d51: "arl-h"}
+
+# GPUs without Xe2's 2-D block I/O (cl_intel_subgroup_2d_block_io): the kernels are built with -DNO_2D_BLOCK, which
+# swaps each intel_sub_group_2d_block_read* for sub-group block reads. 0x7d51: Arc 140T (Arrow Lake-H iGPU, Xe-LPG+,
+# with XMX/DPAS). KINDI_ARC_NO_2D_BLOCK=1 forces it (0 forbids it) on any card.
+NO_2D_BLOCK_IDS = {0x7d51}
+
+
+def no_2d_block(device_id):
+    """True for a GPU that runs the 8-wide kernels (-DNO_2D_BLOCK): no 2-D block I/O, 8-wide DPAS"""
+    f = os.environ.get("KINDI_ARC_NO_2D_BLOCK")
+    return f == "1" or (f != "0" and device_id in NO_2D_BLOCK_IDS)
+
+
+def build_options(options, device_id):
+    return (options + " -DNO_2D_BLOCK").strip() if no_2d_block(device_id) else options
 
 
 def unsupported(device_id):
@@ -416,6 +432,7 @@ class Device(object):
     # ---------------------------------------------------------------- kernels
     def build(self, path, options=""):
         """the module of OpenCL C file path, compiled by ocloc for this card (cached)"""
+        options = build_options(options, self.device_id)
         key = (path, options)
         m = self._mods.get(key)
         if m is not None:

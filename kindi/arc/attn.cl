@@ -67,6 +67,110 @@ inline float ksig(float x) { return 1.f / (1.f + exp(-x)); }
 #ifndef FA_ILP                  /* 1: the S chains of a key block interleaved (more DPAS in flight per thread) */
 #define FA_ILP 0
 #endif
+#ifdef NO_2D_BLOCK
+/* Xe-LPG+ (Arc 140T, PCI 0x7d51): 8-wide DPAS and no 2-D block I/O (see ternary.cl gemm_ptq, tools/arc140t/dpas8_map.py).
+   Layout of the 8-wide f16 form  C 8x8 += A 8x16 B 16x8: a[v] of lane l = the K pair (2l, 2l + 1) of row v; b[v] of lane n =
+   the K pair (2v, 2v + 1) of column n; c[m] of lane n = C[row m][column n].
+   S = q K^T: A = the queries (8 rows, 16 dims per step: a[m] = the dims (2l, 2l + 1) of row m), B = the keys (lane n = key
+   kp = k0 + 8 j + n, b[v] = its dims 2v, 2v + 1: one 32-byte read per lane from the position-major cache, or two 16-bit
+   reads from the dims-major copy with -DKT), 8 keys per tile, KB / 8 tiles per block.
+   O += P V: the reduction index kappa of 16 keys is any labelling as long as P and V agree, so kappa = 2 l is key
+   k0 + 16 jj + l (S tile 2 jj, lane l) and kappa = 2 l + 1 is key k0 + 16 jj + 8 + l (S tile 2 jj + 1, lane l): A = P is
+   then the half2 pair of the two S tiles in each lane (no shuffles), and B (lane n = output dim) has b[v] = the 16-bit
+   values of keys k0 + 16 jj + v and + 8 of that dim: plain loads, 0 for keys past ctx (what the 2-D read gave).
+   Two sub-groups share the 8 query rows: sub-group (id & 1) = hf owns the output dims 128 hf .. 128 hf + 127 (16 tiles of
+   8, as many accumulators as the 16-wide kernel) and both compute the same S (redundantly) and softmax state. A work-group
+   of 16 lanes (k_fa_split) is one row tile, of 128 (k_fa_pf) eight row tiles: the host launches are unchanged. */
+#if FA_QSLM || FA_ILP || FA_PROBE
+#error "attn.cl: FA_QSLM, FA_ILP and FA_PROBE are not ported to the 8-wide DPAS (NO_2D_BLOCK)"
+#endif
+#define FA_REQ __attribute__((intel_reqd_sub_group_size(8)))
+#define FA_RG (get_sub_group_id() >> 1)
+#define FA_DIM(i) (128 * (get_sub_group_id() & 1) + 8 * (i))
+#define FA_NO (HD / 16)
+#define FA_VARS                                                                                                    \
+    int8 qa[HD / 16];                                                                                              \
+    float8 O[FA_NO];                                                                                               \
+    float8 mrow = (float8)(NEG_INF), lrow = (float8)(0.f);                                                       \
+    int8 qpos;
+
+/* rows r0 .. r0 + 7 of KV head g: queries (scaled, fp16) and their positions; rows past M get position -1 */
+#define FA_LOAD(r0)                                                                                                \
+    for (int m = 0; m < 8; m++) {                                                                                  \
+        const int row = min((r0) + m, M - 1), t = row / REP, h = g * REP + row % REP;                              \
+        qpos[m] = (r0) + m < M ? pos0 + t : -1;                                                                    \
+        global const float* q = Qr + ((long)t * NH + h) * HD;                                                      \
+        for (int ks = 0; ks < HD / 16; ks++) {                                                                     \
+            const float2 v = vload2(0, q + 16 * ks + 2 * get_sub_group_local_id()) * scale;                        \
+            qa[ks][m] = as_int((half2)((half)v.x, (half)v.y));                                                     \
+        }                                                                                                          \
+    }                                                                                                              \
+    for (int i = 0; i < FA_NO; i++) O[i] = (float8)0.f;
+
+#ifdef KT
+#define K_LOAD8(kb, ks, kpc)                                                                                       \
+    for (int z = 0; z < 8; z++)                                                                                    \
+        kb[z] = (uint)as_ushort(Kc[((long)g * HD + 16 * (ks) + 2 * z) * ctx + (kpc)]) |                            \
+                ((uint)as_ushort(Kc[((long)g * HD + 16 * (ks) + 2 * z + 1) * ctx + (kpc)]) << 16);
+#else
+#define K_LOAD8(kb, ks, kpc)                                                                                       \
+    {                                                                                                              \
+        global const uint* kq_ = (global const uint*)(Kc + (long)(kpc) * NKV * HD + g * HD + 16 * (ks));           \
+        for (int z = 0; z < 8; z++) kb[z] = kq_[z];                                                                \
+    }
+#endif
+
+/* keys k0 .. k0 + KB - 1 (positions < kend) */
+#define FA_BLOCK(k0)                                                                                               \
+    {                                                                                                              \
+        float8 S[KB / 8];                                                                                          \
+        const int ln = get_sub_group_local_id();                                                                   \
+        for (int j = 0; j < KB / 8; j++) {                                                                         \
+            float8 s = (float8)0.f;                                                                                \
+            const int kp = (k0) + 8 * j + ln, kpc = min(kp, ctx - 1);                                              \
+            for (int ks = 0; ks < HD / 16; ks++) {                                                                 \
+                uint kb[8];                                                                                        \
+                K_LOAD8(kb, ks, kpc);                                                                              \
+                s = intel_sub_group_f16_f16_matrix_mad_k16(qa[ks], as_int8(vload8(0, kb)), s);                     \
+            }                                                                                                      \
+            for (int m = 0; m < 8; m++) if (kp > qpos[m] || kp >= kend) s[m] = NEG_INF;                            \
+            S[j] = s;                                                                                              \
+        }                                                                                                          \
+        float8 bm = S[0];                                                                                          \
+        for (int j = 1; j < KB / 8; j++) bm = fmax(bm, S[j]);                                                      \
+        float8 mn;                                                                                                 \
+        for (int m = 0; m < 8; m++) mn[m] = fmax(mrow[m], sub_group_reduce_max(bm[m]));                            \
+        float8 al, ls = (float8)0.f;                                                                               \
+        for (int m = 0; m < 8; m++) al[m] = mn[m] == NEG_INF ? 1.f : FEXP(mrow[m] - mn[m]);                       \
+        for (int j = 0; j < KB / 8; j++)                                                                           \
+            for (int m = 0; m < 8; m++) {                                                                          \
+                const float e = mn[m] == NEG_INF ? 0.f : FEXP(S[j][m] - mn[m]);                                    \
+                S[j][m] = e; ls[m] += e;                                                                           \
+            }                                                                                                      \
+        for (int m = 0; m < 8; m++) lrow[m] = lrow[m] * al[m] + sub_group_reduce_add(ls[m]);                       \
+        mrow = mn;                                                                                                 \
+        for (int i = 0; i < FA_NO; i++) O[i] *= al;                                                                \
+        for (int jj = 0; jj < KB / 16; jj++) {                                                                     \
+            int8 pa;                                                                                               \
+            for (int m = 0; m < 8; m++) pa[m] = as_int((half2)((half)S[2 * jj][m], (half)S[2 * jj + 1][m]));       \
+            for (int i = 0; i < FA_NO; i++) {                                                                      \
+                const long dv = (long)g * HD + FA_DIM(i) + ln;                                                     \
+                int8 vb;                                                                                           \
+                for (int v = 0; v < 8; v++) {                                                                      \
+                    const int ka = (k0) + 16 * jj + v, kc = ka + 8;                                                \
+                    const uint lo = ka < ctx ? (uint)as_ushort(Vc[(long)ka * NKV * HD + dv]) : 0u;                \
+                    const uint hi = kc < ctx ? (uint)as_ushort(Vc[(long)kc * NKV * HD + dv]) : 0u;                 \
+                    vb[v] = (int)(lo | (hi << 16));                                                                \
+                }                                                                                                  \
+                O[i] = intel_sub_group_f16_f16_matrix_mad_k16(pa, vb, O[i]);                                       \
+            }                                                                                                      \
+        }                                                                                                          \
+    }
+#else
+#define FA_REQ REQ
+#define FA_RG get_sub_group_id()
+#define FA_DIM(i) (16 * (i))
+#define FA_NO (HD / 16)
 /* the state of a sub-group's 8 rows */
 #if FA_QSLM
 /* query tile ks of the sub-group's 8 rows: element m of lane l at qs[128 ks + 16 m + l] (sub-group block reads) */
@@ -181,9 +285,11 @@ inline float ksig(float x) { return 1.f / (1.f + exp(-x)); }
         }                                                                                                          \
     }
 
+#endif /* NO_2D_BLOCK */
+
 #undef FA_NSG
 #define FA_NSG 1
-REQ __attribute__((reqd_work_group_size(16, 1, 1)))
+FA_REQ __attribute__((reqd_work_group_size(16, 1, 1)))
 kernel void k_fa_split(global const float* Qr, global const half* Kc, global const half* Vc, int NH, int NKV, int T,
                        int ctx, global const int* prm, float scale, int SPL, global float* Part) {
     const int g = get_group_id(1), s = get_group_id(2), r0 = get_group_id(0) * 8;
@@ -199,7 +305,7 @@ kernel void k_fa_split(global const float* Qr, global const half* Kc, global con
         if (r0 + m >= M) break;
         global float* pp = Part + ((long)(r0 + m + g * M) * nsp + s) * (HD + 2);
         if (ln == 0) { pp[0] = mrow[m]; pp[1] = lrow[m]; }
-        for (int i = 0; i < HD / 16; i++) pp[2 + 16 * i + ln] = O[i][m];
+        for (int i = 0; i < FA_NO; i++) pp[2 + FA_DIM(i) + ln] = O[i][m];
     }
 }
 #undef FA_NSG
@@ -226,11 +332,11 @@ kernel void k_fa_merge(global const float* Part, global const float* Q, int QS, 
     Out[(long)t * NH * HD + h * HD + i] = o / L * ksig(Q[(long)t * QS + h * 2 * HD + HD + i]);
 }
 
-REQ __attribute__((reqd_work_group_size(128, 1, 1)))
+FA_REQ __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void k_fa_pf(global const float* Qr, global const half* Kc, global const half* Vc, int NH, int NKV, int T,
                     int ctx, global const int* prm, float scale, global const float* Q, int QS, global float* Out) {
     const int g = get_group_id(1), REP = NH / NKV, M = T * REP, pos0 = prm[0];
-    const int wr0 = get_group_id(0) * 64, r0 = wr0 + 8 * get_sub_group_id();
+    const int wr0 = get_group_id(0) * 64, r0 = wr0 + 8 * FA_RG;
     const int lastrow = min(wr0 + 63, M - 1);
     const int kend = pos0 + lastrow / REP + 1;                      /* keys the work-group's last row sees */
     FA_VARS
@@ -244,8 +350,8 @@ kernel void k_fa_pf(global const float* Qr, global const half* Kc, global const 
         const int row = r0 + m;
         if (row >= M) break;
         const int t = row / REP, h = g * REP + row % REP;
-        for (int i = 0; i < HD / 16; i++) {
-            const int d = 16 * i + ln;
+        for (int i = 0; i < FA_NO; i++) {
+            const int d = FA_DIM(i) + ln;
             Out[(long)t * NH * HD + h * HD + d] = O[i][m] / lrow[m] * ksig(Q[(long)t * QS + h * 2 * HD + HD + d]);
         }
     }
@@ -254,12 +360,12 @@ kernel void k_fa_pf(global const float* Qr, global const half* Kc, global const 
 /* k_fa_pfs: the prompt attention of k_fa_pf with the keys split across work-groups (dimension 2, NS splits of
    SL = the keys up to the work-group's last row / NS, rounded up to KB): NS times the work-groups at long positions.
    Writes (m, l, O) per (row, split) like k_fa_split (an empty split writes m = -inf, l = 0); k_fa_pmerge merges. */
-REQ __attribute__((reqd_work_group_size(128, 1, 1)))
+FA_REQ __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void k_fa_pfs(global const float* Qr, global const half* Kc, global const half* Vc, int NH, int NKV, int T,
                      int ctx, global const int* prm, float scale, global float* Part) {
     const int g = get_group_id(1), s = get_group_id(2), ns = get_num_groups(2), REP = NH / NKV, M = T * REP;
     const int pos0 = prm[0];
-    const int wr0 = get_group_id(0) * 64, r0 = wr0 + 8 * get_sub_group_id();
+    const int wr0 = get_group_id(0) * 64, r0 = wr0 + 8 * FA_RG;
     const int lastrow = min(wr0 + 63, M - 1);
     const int kall = pos0 + lastrow / REP + 1;
     const int SL = ((kall + ns - 1) / ns + KB - 1) / KB * KB;
@@ -275,7 +381,7 @@ kernel void k_fa_pfs(global const float* Qr, global const half* Kc, global const
         if (r0 + m >= M) break;
         global float* pp = Part + ((long)(r0 + m + g * M) * ns + s) * (HD + 2);
         if (ln == 0) { pp[0] = mrow[m]; pp[1] = lrow[m]; }
-        for (int i = 0; i < HD / 16; i++) pp[2 + 16 * i + ln] = O[i][m];
+        for (int i = 0; i < FA_NO; i++) pp[2 + FA_DIM(i) + ln] = O[i][m];
     }
 }
 
@@ -306,6 +412,7 @@ kernel void k_kt(global const half* Kc, global half* Kt, int NKV, int T, int ctx
     Kt[(long)gd * ctx + pos] = Kc[(long)pos * NKV * HD + gd];
 }
 
+#ifndef NO_2D_BLOCK   /* k_fa_pf2 / k_fa_pf3: 16-wide matrix-unit kernels, not yet ported to the 8-wide DPAS of the Arc 140T */
 /* ---------------------------------------------------------------- k_fa_pf2: prompt attention, more reuse per load
    A sub-group pair takes 16 query rows (two DPAS M tiles); sub-group `hf` of the pair owns the output dims
    128 hf .. + 127 and the query dims of the same half. Each K tile read feeds both M tiles (S over its dims half),
@@ -516,3 +623,4 @@ kernel void k_fa_pf3(global const float* Qr, global const half* Kc, global const
             }
         }
 }
+#endif /* NO_2D_BLOCK */

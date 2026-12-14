@@ -383,6 +383,8 @@ class Model(object):
 
     def _pcfg(self):
         """the prompt-product settings (GD, GDKS, GDLRF, BK) of this engine: w16's for the gated engines"""
+        if ze.no_2d_block(self.dev.device_id):      # gemmd / gemmbk exist only in the 16-wide build: plain gemmb
+            return ("0", 1, False, 1)
         gated = type(self).__module__ in CONVPF_GATED
         return (GDM_ENV or ("q6" if gated else "0"), int(GDKS_ENV or (4 if gated else 1)),
                 (GDLRF_ENV == "1") if GDLRF_ENV is not None else gated, int(BK_ENV or (4 if gated else 1)))
