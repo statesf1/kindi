@@ -183,12 +183,32 @@ def ocloc_build(path, options, device, out):
     return out
 
 
+def _included(path, seen=None):
+    """the bytes of OpenCL C file path followed by those of the files it #includes (\"name\"), recursively, each once"""
+    seen = set() if seen is None else seen
+    full = os.path.abspath(path)
+    if full in seen:
+        return b""
+    seen.add(full)
+    src = open(full, "rb").read()
+    out = src
+    for ln in src.splitlines():
+        t = ln.strip()
+        if t.startswith(b"#include") and t.count(b'"') >= 2:
+            inc = os.path.join(os.path.dirname(full), t.split(b'"')[1].decode())
+            if os.path.exists(inc):
+                out += b"\0" + _included(inc, seen)
+    return out
+
+
 def compile_cl(path, options, device_id, cdir=None):
     """the native binary of OpenCL C file path for device_id: the cache (KINDI_ARC_CACHE), else the binary shipped for
     the card's IP (KINDI_ARC_BIN), else compiled by ocloc into the cache. With KINDI_ARC_NOCOMPILE=1 a binary in
     neither place is an error: test hosts run binaries built elsewhere (kindi.arc.prebuild)."""
     src = open(path, "rb").read()
-    h = hashlib.sha256(src + options.encode() + b"%x" % device_id + _ocloc_version().encode()).hexdigest()
+    # (the cache key covers the #included files too: a kernel file such as inkling.cl includes moe.cl and kq.cl, and a binary
+    # built before an edit of those must not be reused; the shipped-binary key below stays the main file's, as released)
+    h = hashlib.sha256(_included(path) + options.encode() + b"%x" % device_id + _ocloc_version().encode()).hexdigest()
     cdir = cdir or cache_dir()
     out = os.path.join(cdir, h[:24] + ".bin")
     if os.path.exists(out):

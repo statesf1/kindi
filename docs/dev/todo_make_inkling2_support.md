@@ -84,3 +84,15 @@ size 16; the Bonsai gemv kernels already run that way), so it needs no change, o
 - 2026-12-13 1 GiB single-allocation limit: NOT a problem for the Q4_K_M. The largest tensors are token_embd/output (0.46 GiB each) and the expert gate_up planes (<= 0.44 GiB per layer);
   nothing needs slicing. Also: `zeMemAllocDevice` with `ze_relaxed_allocation_limits_exp_desc_t` (pNext stype 0x00020001, flags 1) allows single allocations of 2/3/5 GiB on this GPU
   (`memprobe.py --relaxed`), so a bigger tensor could use it. Next: download Inkling-2-Mini-UD-Q4_K_M.gguf to /opt/models (sha256 78fcedcf...), `inkrun MODEL --gate --speed 16 --ctx 4096`.
+
+## Inkling-2-Mini runs on the Arc 140T (2026-12-13)
+- `Inkling-2-Mini-UD-Q4_K_M.gguf` (sha256 verified; downloaded in the Kindi distro to /opt/models, resumed after a network failure) loads: 24 layers, 16.60 GB weights + buffers = 17.13 GB
+  on the card at ctx 4096, load 54-140 s. `fitctx` refused it first (card reports 17.6 GB, reserve 640 MB + 2 %): run with `KINDI_ARC_MEM_MB=19000`
+  (memprobe showed 17 GiB device allocations work). Windows pagefile rose by ~10 GiB while it ran (free RAM stayed 17-20 GiB): memory is tight.
+- GATE (kindi/reference-inkling2-mini.json, 8 cases incl. the 1,456-token long_swa_1060): prompt-chunk path (ported gemmb/gemmg/attn_pf kernels) PASS 523/528, 5 near-tie, 0 hard;
+  decode path PASS 523/528, 5 near-tie, 0 hard.
+- Speed (untuned): decode 113 ms/token = 8.8 tok/s (T=2: 179 ms, T=4: 328 ms, T=8: 590 ms); prefill 38 tok/s on the 1,456-token prompt.
+- BUG FOUND on the way: the kernel cache key (ze.compile_cl) hashed only the main .cl file, not its #includes. After editing moe.cl/kq.cl a stale inkling.cl binary (old 16-wide
+  gemmb_q80) was reused: prompt path wrong from layer 0 (rel_err ~1), while iktest passed (it does not run gemmb_q80). Fixed: the key now covers the included files (`ze._included`).
+  Tools: `tools/arc140t/ik_pfdiff.py` (decode vs prompt path, per layer visit), `ik_gemmb_shapes.py` (Q8M.gemmb vs Mat8 vs numpy on Inkling shapes).
+- Next: install/serve (tools/install_arc.sh `--model inkling` on 0x7d51 with KINDI_ARC_MEM_MB, service), speed work (prefill and decode), then smaller files (needs new quant decoders).
