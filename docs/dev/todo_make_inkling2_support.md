@@ -21,7 +21,7 @@ Branch `arc-140t-wsl2` (local `C:\Users\fossj1\Downloads\kindi-src`, fork `state
 - [ ] Record the numbers in ARC140T-PORT-NOTES.md. Decision: can weights live in host/shared memory beyond the device cap?
 
 ### 2. Port the Inkling kernels to the 8-wide path, tested per kernel (does not need the model to fit)
-- [ ] Read `inkling.py`, `inkling.cl`, `ikattn.cl`, `moe.cl`, `qwen4*.cl`: list every `intel_sub_group_2d_block*`, `matrix_mad` (16-wide) and `reqd_sub_group_size(16)`.
+- [x] Read `inkling.py`, `inkling.cl`, `ikattn.cl`, `moe.cl`: list below ("Kernel inventory").
 - [ ] `moe.cl`: NVFP4 and Q5_K/Q8_0 grouped expert GEMM (`#ifdef NO_2D_BLOCK`, originals untouched in `#else`). Test: `moetest.py`.
 - [ ] `ikattn.cl` + `inkling.cl`: attention, loop/DSpark-free path first. Test: `iktest.py`.
 - [ ] Guard out kernels that are not ported (as done for gemmi/gemmc/gemmd/gemmbk) and make `inkling.py` select ported variants for 0x7d51.
@@ -55,3 +55,20 @@ Range-GET the first 12 MB and parse (GGUF v3: magic, version, n_tensors, n_kv, k
   its pagefile did not rise noticeably (3.4 -> 4.3 GiB pagefile), the Windows GPU counters do not show the WSL allocations. So the 16.4 GiB from clinfo is not a hard cap.
 - Host-pinned (`zeMemAllocHost`): fails at 7.5 GiB (0x70000002, out of host memory): limited by the WSL VM.
 - Shared (`zeMemAllocShared`): 8 GiB ok (cap of that run).
+
+## Kernel inventory for the 8-wide port (read 2026-12-13)
+Only the matrix (DPAS) kernels need work. Everything else is plain OpenCL with sub-group reductions at SGS = 16 (the 140T supports sub-group
+size 16; the Bonsai gemv kernels already run that way), so it needs no change, only a test.
+
+| File | Needs the port | No change needed (test only) |
+|---|---|---|
+| `ikattn.cl` | none: `ik_prep`, `ik_attn`, `ik_attn_pf`, `ik_attn_merge` use only `sub_group_reduce_*`/`broadcast` | all four (run `iktest`) |
+| `inkling.cl` | `ik_gemmg_nv`, `ik_gemmg_q5k`, `ik_gemmg_q80` (prompt/prefill expert GEMMs: use `MG_HEAD`/`MG_STEP`/`MG_STORE` from moe.cl) | `ik_quant32`, `ik_q80_*`, `ik_nv_pairs`, `ik_q80_pairs`, `ik_q5k_pairs`, `ik_embed`, `ik_rms`, `ik_mix`, `ik_ctrl_*`, `ik_gemv_*`, `ik_tobf16`, `ik_conv`, `ik_route`, `ik_situ`, `ik_comb`, `ik_add`, `ik_head_argmax` |
+| `moe.cl` | macro family `MG_*` (`MG_STEP` = `intel_sub_group_2d_block_read_16b_32r16x1c` + 16-wide `bf16_bf16_matrix_mad_k16`); family `ME_*` = `moe_gemmb_q4k/q6k/q80` (block-read + 16-wide mad: compiles, wrong results); `moe_gemmg_q4k/q6k/q80` | `gemv_q80_*`, `gemmb_q80`?, `k_gemv_f32`, `k_topk`, `moe_q4k/q6k/q80` (decode gemv), `k_moe_comb`, `k_moe_tiles`, `k_moe_gather`, `k_gemv_f32t/r` |
+
+- The decode path (`TMAX = 8`, the `ik_q80_N` / `moe_q*` matrix-vector kernels) is NOT matrix-engine code: decode should work with no kernel change.
+- Prefill (long prompts) uses the `*_gemmg_*` / `*_gemmb_*` expert GEMMs: port those with the same recipe as Bonsai (8-wide DPAS, A tile from
+  `intel_sub_group_block_read`, B built per lane from the dequantized weights; `B[v]` of lane n = K pair (2v,2v+1) of column n).
+- A cheap first milestone: run prefill through the decode (matrix-vector) kernels one token chunk at a time (slow but correct), then port the GEMMs for speed.
+- Measured baseline: `iktest --data` on the unported tree fails to BUILD `inkling.cl` with `-DNO_2D_BLOCK`: only `MG_STEP`'s
+  `intel_sub_group_2d_block_read_16b_32r16x1c` is undeclared (7 uses: moe_gemmg_* and ik_gemmg_*). Tests: `python -m kindi.arc.iktest --make DIR` then `--data DIR`; `moetest.py` likewise.
