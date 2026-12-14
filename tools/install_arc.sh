@@ -152,8 +152,8 @@ fi
 [ -n "$RENDER" ] || die "no Intel Arc B-series card (device id 0xe2xx) or Arc 140T (0x7d51) here$([ -n "$CARD" ] && echo " as $CARD"); the Arc engine needs Xe2 (Battlemage) or an Arrow Lake-H Arc 140T"
 IGPU=0; [ "$DID" != 0x7d51 ] || IGPU=1
 case "$MODEL_KEY" in
-    bonsai-*) ;;
-    *) [ $IGPU = 0 ] || die "$TITLE does not run on the Arc 140T yet (only the ternary Bonsai models do: --model bonsai-2b, bonsai-4b or bonsai-9b)";;
+    bonsai-*|inkling) ;;
+    *) [ $IGPU = 0 ] || die "$TITLE does not run on the Arc 140T yet (only the ternary Bonsai models and Inkling-2-Mini do: --model bonsai-2b, bonsai-4b, bonsai-9b or inkling)";;
 esac
 case "$DID" in
     0xe20b) CARDNAME="Arc B580 (BMG-G21)"; VRAM_MIB=12288;; 0xe20c) CARDNAME="Arc B570 (BMG-G21)"; VRAM_MIB=10240;;
@@ -168,6 +168,14 @@ fi
 ARC_CTX=$CTX                # --ctx wins; else the size that fits this card (the engine reserves it all at load)
 if [ -z "$ARC_CTX" ] && [ -n "$VRAM_MIB" ] && [ "$VRAM_MIB" -lt 32768 ]; then ARC_CTX=${CTX_UNDER32:-}
 elif [ -z "$ARC_CTX" ]; then ARC_CTX=${CTX_32:-}; fi
+# Arc 140T + Inkling-2-Mini: the weights fill the shared memory (17.1 GB at 4,096 tokens). The engine's own fit check refuses it (the card
+# reports 17.6 GB, less its reserve); KINDI_ARC_MEM_MB tells it what the probe measured (tools/arc140t/memprobe.py: 17 GiB allocations work)
+IGPU_MEM_MB=""
+if [ $IGPU = 1 ] && [ "$MODEL_KEY" = inkling ]; then
+    [ -n "$CTX" ] || ARC_CTX=4096
+    IGPU_MEM_MB=${KINDI_ARC_MEM_MB:-19000}
+    say "Arc 140T: Inkling-2-Mini needs about 17 GB of the PC's 31 GB (shared with Windows): close other programs; context $ARC_CTX; KINDI_ARC_MEM_MB=$IGPU_MEM_MB"
+fi
 [ -z "$ARC_CTX" ] || say "context: $ARC_CTX tokens on this card (KINDI_CTX in the service$([ -n "$CTX" ] && echo ", from --ctx"))"
 if [ $WSL = 0 ] && [ -e "/dev/dri/$RENDER" ] && ! { [ -r "/dev/dri/$RENDER" ] && [ -w "/dev/dri/$RENDER" ]; }; then
     msg="this user cannot open /dev/dri/$RENDER: add it to the render group (sudo usermod -aG render ${USER:-$(id -un)}), log in again, and run this again"
@@ -306,6 +314,7 @@ fi
 SVC_ENV="KINDI_PACK=$DIR/pack KINDI_STATE_DIR=$DIR/state KINDI_ARC_CACHE=$DIR/kernels PYTHONUNBUFFERED=1"   # the model id: from the pack
 [ ! -f "$ARC_BIN/.sha256-ok" ] || SVC_ENV="$SVC_ENV KINDI_ARC_BIN=$ARC_BIN"
 [ -z "$ARC_CTX" ] || SVC_ENV="$SVC_ENV KINDI_CTX=$ARC_CTX"
+[ -z "$IGPU_MEM_MB" ] || SVC_ENV="$SVC_ENV KINDI_ARC_MEM_MB=$IGPU_MEM_MB"
 [ $MTP = 1 ] || SVC_ENV="$SVC_ENV KINDI_ARC_MTP=0"
 if [ $VERIFY = 1 ]; then
     say "the gate: kindi verify on the card (the first run compiles the kernels with ocloc: minutes)"
