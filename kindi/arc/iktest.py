@@ -364,7 +364,7 @@ def run(d, fake=False):
         part2 = dev.alloc(4 * T * R.NH * nsp2 * (R.HD + 2))
         att2 = dev.alloc(4 * T * R.NH * R.HD)
         g = dev.graph()
-        ka.ik_attn_pf.append(g.cl, ((T + 7) // 8 * R.NH, nsp2), (16,), [Q, Rr, up(A["a_sinks"]), up(A["a_relb"]), kc, vc,
+        ka.ik_attn_pf.append(g.cl, ((T + I.QB_PF - 1) // I.QB_PF * R.NH, nsp2), (16,), [Q, Rr, up(A["a_sinks"]), up(A["a_relb"]), kc, vc,
                                                                          cap, 1 - full, prm, T, 1024, nsp2, part2])
         ka.ik_attn_merge.append(g.cl, (T * R.NH,), (R.HD,), [part2, nsp2, up(A["a_G"]), att2])
         g.end()

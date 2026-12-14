@@ -145,3 +145,7 @@ size 16; the Bonsai gemv kernels already run that way), so it needs no change, o
   T=256 chunk: ik_gemmg_nv 35.7 -> 6.7 ms/call, gemmb_q80 4.8 -> 0.74 ms/call, whole call 5.8 s -> 2.1 s.
   Gate: pf path 527/528 (long case 1,456 tokens 16.5 s = 88 tok/s prefill, was 38), dec path 523/528, 0 hard misses.
 - Next: the same staging in ik_gemmg_q5k / ik_gemmg_q80 / the shared MG_STEP and BF_STEP macros (moe_gemmg_*, gemmb_q4k/q6k, gemm_bf16), ik_attn_pf, ik_q80_1.
+- ik_attn_pf: 8 queries per sub-group needed 2 x 128 registers per lane (acc[8][8] + d8[8] on SIMD16): it spilled. QB = 4: 10.2 -> 5.0 ms/call at T=256
+  (QB = 2: 8.2 ms; a precomputed relative-bias table and an unrolled V loop made no difference). `QB_PF` in inkling.py must equal `QB` in ikattn.cl.
+  Gate pf path: 1,456-token case 13 s (115 tok/s prefill). Remaining T=256 profile (1.47 s): ik_gemmg_nv 6.1 ms x 88, ik_attn_pf 4.9 x 48, gemmb_q80 0.69 x 288, ik_gemv_f32 0.55 x 240.
+  A DPAS version of ik_attn_pf (as attn.cl k_fa_pf, fp16/bf16 Q) would be the next step there.

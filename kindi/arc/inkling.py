@@ -29,6 +29,7 @@ TMAX = 8                     # decode / verify calls: the matrix-vector kernels 
 # prompt chunks (T > TMAX): bf16 products on the matrix units (dense: kq.cl gemmb; experts: gathered tiles)
 TP = int(os.environ.get("KINDI_ARC_IK_TP", "256"))
 SPL = int(os.environ.get("KINDI_ARC_IK_SPL", "256"))     # attention: key positions per split (decode)
+QB_PF = 4                                                 # (queries per sub-group in ik_attn_pf: ikattn.cl QB)
 SPL_PF = 1024                                             # (prompt chunks)
 NVIRT = NL + (NPASS - 1) * (CORE1 - CORE0)                # 48 layer visits
 NCOLS = (1, 2, 3, 4, 5, 6, 8)
@@ -302,7 +303,7 @@ class Model(object):
                                              L["attn_rel_clip"], 0 if swa else 1, self.prm, cap, kc, vc])
         if pf:                                       # 8 queries per sub-group (K / V read once for them)
             nsp = 2 if swa else self.nsp_full_pf
-            ka.ik_attn_pf.append(cl, ((T + 7) // 8 * NH, nsp), (16,), [
+            ka.ik_attn_pf.append(cl, ((T + QB_PF - 1) // QB_PF * NH, nsp), (16,), [
                 self.q, self.r, self.sinks, L["attn_rel_bias"], kc, vc, cap, 1 if swa else 0, self.prm, T, SPL_PF, nsp,
                 self.part])
         else:

@@ -126,7 +126,9 @@ REQ kernel void ik_attn(global const float* Q, global const float* R, global con
    the 8 queries. The split covers positions a .. b of the union of the queries' ranges (a = the first query's first
    key + sp * SPL); each query masks the keys it does not reach (before its window start, after itself). The partials
    are the ones of ik_attn (per query and split; m = -inf: no key) for ik_attn_merge */
-#define QB 8
+#ifndef QB
+#define QB 4          /* queries per sub-group (the host grid: inkling.py QB_PF); 8 needs 2 x 128 registers per lane (spills) */
+#endif
 REQ kernel void ik_attn_pf(global const float* Q, global const float* R, global const float* sinks,
                            global const float* relb, global const ushort* Kc, global const ushort* Vc, int cap, int swa,
                            global const int* prm, int T, int SPL, int nsp, global float* Part) {
