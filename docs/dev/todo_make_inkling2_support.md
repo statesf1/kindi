@@ -1,0 +1,49 @@
+# TODO: make Inkling-2-Mini run on the Arc 140T (WSL2, 31 GB RAM shared with the GPU)
+
+Checkpoint file: if the PC freezes or restarts, read this and `docs/dev/ARC140T-PORT-NOTES.md`, then continue at the first unchecked item.
+Branch `arc-140t-wsl2` (local `C:\Users\fossj1\Downloads\kindi-src`, fork `statesf1/kindi`). Commit and push after every item.
+
+## State at the start (2026-12-13)
+- Bonsai 2B/4B/9B work (gate PASS, services on ports 8121/8122/8123). Kernels ported to the 8-wide DPAS form (`-DNO_2D_BLOCK`).
+- Inkling-2-Mini is NOT ported: `moe.cl`, `inkling.cl`, `ikattn.cl` are still the 16-wide Battlemage kernels.
+- Memory: PC 31 GB; WSL gets 15 GB (default half); Level Zero reports 16.4 GiB device memory (probably Windows' shared-GPU cap).
+- Files (unsloth/Inkling-2-Mini-GGUF): `UD-Q4_K_M` 16.61 GB (the one the engine reads: experts NVFP4 + Q5_K gate/up, NVFP4 + Q8_0 down,
+  attn_q/embed/output Q8_0). `UD-Q2_K_XL` 9.14 GB does NOT load: experts IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S, down type 42/NVFP4/MXFP4,
+  attn Q6_K/Q5_K/Q4_K/IQ3_XXS, embd IQ4_XS, output Q4_K. `kindi/arc/inkling.py` raises ValueError for any expert type except
+  gate_up NVFP4|Q5_K and down NVFP4|Q8_0. No IQ2_M in the unsloth repo (AtomicChat/...AD-IQ2_M 8.67 GB is third-party, same problem).
+- Tool to read GGUF tensor types from the first 12 MB of a remote file: see "Header scan" at the end.
+
+## Plan
+### 1. Measure the real memory ceiling (no porting)
+- [ ] `tools/arc140t/memprobe.py`: ctypes Level Zero, allocate until failure with `zeMemAllocDevice`, `zeMemAllocHost`, `zeMemAllocShared`
+      (chunks of 512 MiB, free at the end; also report `maxMemAllocSize` and the single-allocation limit). Run it with WSL memory at 15 GB and at 24 GB.
+- [ ] Set `memory=24GB` in `%UserProfile%\.wslconfig` (`install.ps1 -WslMemoryGB 24` does it; needs `wsl --shutdown`); close memory-heavy Windows apps.
+- [ ] Record the numbers in ARC140T-PORT-NOTES.md. Decision: can weights live in host/shared memory beyond the device cap?
+
+### 2. Port the Inkling kernels to the 8-wide path, tested per kernel (does not need the model to fit)
+- [ ] Read `inkling.py`, `inkling.cl`, `ikattn.cl`, `moe.cl`, `qwen4*.cl`: list every `intel_sub_group_2d_block*`, `matrix_mad` (16-wide) and `reqd_sub_group_size(16)`.
+- [ ] `moe.cl`: NVFP4 and Q5_K/Q8_0 grouped expert GEMM (`#ifdef NO_2D_BLOCK`, originals untouched in `#else`). Test: `moetest.py`.
+- [ ] `ikattn.cl` + `inkling.cl`: attention, loop/DSpark-free path first. Test: `iktest.py`.
+- [ ] Guard out kernels that are not ported (as done for gemmi/gemmc/gemmd/gemmbk) and make `inkling.py` select ported variants for 0x7d51.
+- [ ] After each kernel: commit + push + one line in the notes.
+
+### 3. Fit the model (cheapest first)
+- [ ] Q4_K_M as it is (15.5 GiB): only if step 1 allows host/shared memory for weights, or part stays in the file (the token embedding is already read per row).
+- [ ] Keep context at 4096-8192 (KV cache small).
+- [ ] If still too big: requantize/accept another file; each new type needs a decode kernel on the 8-wide path (Q4_K/Q6_K reuse `gemm_q4k`/`gemm_q6k`).
+- [ ] Scan other candidates' headers (unsloth IQ4_XS, Q3_K_XL, IQ3_XXS; AtomicChat `AD-*`) for files that use only types the engine/ported kernels read.
+
+### 4. Gate and serve
+- [ ] Gate against the llama.cpp reference (`kindi/reference-inkling2-mini.json`): `inkrun.py` / `kindi verify`. Third-party GGUFs are untrusted until they pass.
+- [ ] `tools/install_arc.sh --model inkling` accepts 0x7d51 (it currently refuses it: only bonsai-* on the 140T; remove that rule once it works).
+- [ ] Service on its own port (8115, the installer default), `install.json` entry, notes, commit, push.
+
+### Expectations / risks
+- Decode: a few tok/s at best (MoE, ~16 GB read per full expert set, bandwidth ~50-90 GB/s). Prefill slow (0.2-0.7 TFLOPS so far).
+- Windows + WSL + GPU share the 31 GB: model ~16 GB leaves ~15 GB for everything else. Loading repacks through host RAM (transient extra).
+- A freeze/restart: `/opt` in the Kindi distro survives (models, `/opt/kindi-cache`); `/tmp` does not. Services: `~/.kindi/src-arc140t` is the LF copy used by the units.
+
+## Header scan (remote GGUF tensor types)
+Range-GET the first 12 MB and parse (GGUF v3: magic, version, n_tensors, n_kv, kv pairs, tensor infos). Script used in the session:
+`tools/arc140t/ggufscan.py URL` printing, per tensor kind (blk.N. stripped), a count by ggml type. Recreate it if needed (type ids: 0 F32, 1 F16, 2 Q4_0, 8 Q8_0,
+10 Q2_K, 12 Q4_K, 13 Q5_K, 14 Q6_K, 16 IQ2_XXS, 17 IQ2_XS, 18 IQ3_XXS, 19 IQ1_S, 20 IQ4_NL, 21 IQ3_S, 22 IQ2_S, 23 IQ4_XS, 29 IQ1_M, 30 BF16, 39 MXFP4, 40 NVFP4).
