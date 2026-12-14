@@ -204,3 +204,15 @@ Bonsai 9B (port 8123) and 4B (port 8122) installed as systemd user services (`ki
 `tools/install_arc.sh --model bonsai-9b|bonsai-4b --yes` from an LF copy of the branch at `~/.kindi/src-arc140t` (the unit's PYTHONPATH).
 Default ports: 2B 8121, 4B 8122, 9B 8123. Both can run at once; chat tested on each (9B 11.5 tok/s, 4B 16.6 tok/s through the API, kernels untuned).
 Stopped from the Kindi Monitor, 4B tested alone: OK. Next target: Inkling-2-Mini (moe.cl and the attention/gemm kernels it uses are still 16-wide).
+
+## CHECKPOINT (2026-12-13, before performance work)
+State: everything below is committed and pushed (`fork/arc-140t-wsl2`). Resume from here after a freeze or restart.
+- Works on the Arc 140T (0x7d51, WSL2): Bonsai 2B/4B/9B (ports 8121/8122/8123) and Inkling-2-Mini Q4_K_M (port 8115, ctx 4096, `KINDI_ARC_MEM_MB=19000`).
+  All passed the reference gate (Bonsai 192/192, 190/192, 165/165; Inkling 523/528, 0 hard misses). Installers: `install.ps1` -> `install.sh --gpu arc` -> `tools/install_arc.sh --model ...`.
+- Services (systemd user, distro Kindi, user fossj1): `kindi-arc-bonsai-4b`, `kindi-arc-bonsai-9b`, `kindi-arc-inkling` (the 2B unit is disabled). Run ONE large model at a time (Inkling uses ~17 GB of the shared memory).
+  `systemctl --user stop/start kindi-arc-inkling` ; LF source copy used by the units: `~/.kindi/src-arc140t` (refresh after changing the branch).
+- Needed for Inkling: open-files limit raised (install_arc.sh does it, unit has LimitNOFILE); `.wslconfig` memory=10GB (optional); close big Windows programs.
+- Speed today (untuned): Bonsai 2B 39 tok/s decode, 4B 19.7, 9B 13.3; Inkling 8.8 tok/s decode, 38 tok/s prefill (1,456 tokens); prefill of Bonsai 21-120 tok/s.
+- Open items: speed work (prefill GEMMs, attention scalar V loads, decode batching T=2..8 scales badly), smaller Inkling files (need IQ/Q2-3_K decode), 2D-block kernels still guarded out
+  (gemmi/gemmc/gemmd/gemmbk/pf2/pf3), moe.cl-based Qwen3.6-A3B / Qwen4 / qwen4*.cl not tested here, `install.sh --uninstall` only knows Docker containers, upstream bug report (docs/dev/BUG-REPORT-kernel-cache-includes.md).
+- Files: `docs/dev/ARC140T-PORT-NOTES.md`, `docs/dev/todo_make_inkling2_support.md`, `tools/arc140t/` (probes, memprobe, ik_pfdiff, ggufscan). Copies of the notes/todo/bug report are in the Kindi folder.
