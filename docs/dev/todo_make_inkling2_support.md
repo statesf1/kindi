@@ -15,7 +15,7 @@ Branch `arc-140t-wsl2` (local `C:\Users\fossj1\Downloads\kindi-src`, fork `state
 
 ## Plan
 ### 1. Measure the real memory ceiling (no porting)
-- [ ] `tools/arc140t/memprobe.py`: ctypes Level Zero, allocate until failure with `zeMemAllocDevice`, `zeMemAllocHost`, `zeMemAllocShared`
+- [x] (first results below, 2026-12-13) `tools/arc140t/memprobe.py`: ctypes Level Zero, allocate until failure with `zeMemAllocDevice`, `zeMemAllocHost`, `zeMemAllocShared`
       (chunks of 512 MiB, free at the end; also report `maxMemAllocSize` and the single-allocation limit). Run it with WSL memory at 15 GB and at 24 GB.
 - [ ] Set `memory=24GB` in `%UserProfile%\.wslconfig` (`install.ps1 -WslMemoryGB 24` does it; needs `wsl --shutdown`); close memory-heavy Windows apps.
 - [ ] Record the numbers in ARC140T-PORT-NOTES.md. Decision: can weights live in host/shared memory beyond the device cap?
@@ -47,3 +47,11 @@ Branch `arc-140t-wsl2` (local `C:\Users\fossj1\Downloads\kindi-src`, fork `state
 Range-GET the first 12 MB and parse (GGUF v3: magic, version, n_tensors, n_kv, kv pairs, tensor infos). Script used in the session:
 `tools/arc140t/ggufscan.py URL` printing, per tensor kind (blk.N. stripped), a count by ggml type. Recreate it if needed (type ids: 0 F32, 1 F16, 2 Q4_0, 8 Q8_0,
 10 Q2_K, 12 Q4_K, 13 Q5_K, 14 Q6_K, 16 IQ2_XXS, 17 IQ2_XS, 18 IQ3_XXS, 19 IQ1_S, 20 IQ4_NL, 21 IQ3_S, 22 IQ2_S, 23 IQ4_XS, 29 IQ1_M, 30 BF16, 39 MXFP4, 40 NVFP4).
+
+## Memory probe results (WSL 15 GB VM, PC 31.5 GB, Windows free 13-18 GB; Bonsai services stopped; `tools/arc140t/memprobe.py`, `winfree.ps1`)
+- `maxMemAllocSize` = 1.00 GiB: ONE device allocation above 1 GiB fails (0x78000009 UNSUPPORTED_SIZE, tried 2 and 4 GiB). Big tensors
+  (Inkling experts) must be split into buffers of at most 1 GiB each.
+- Device memory in 512 MiB chunks, each touched by a GPU fill: 6, 12, 15 and **17 GiB all succeed** (cap reached, no failure); Windows free memory and
+  its pagefile did not rise noticeably (3.4 -> 4.3 GiB pagefile), the Windows GPU counters do not show the WSL allocations. So the 16.4 GiB from clinfo is not a hard cap.
+- Host-pinned (`zeMemAllocHost`): fails at 7.5 GiB (0x70000002, out of host memory): limited by the WSL VM.
+- Shared (`zeMemAllocShared`): 8 GiB ok (cap of that run).
