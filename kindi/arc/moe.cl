@@ -248,30 +248,44 @@ kernel void k_moe_tiles(global const int* ids, int P, int E, global int* plist, 
 /* Y [pair][ystride] = W_e . x_pair for the pairs of tile get_group_id(0); x rows bf16 xb [rows][K], pair pr reads
    row pr / XR. One sub-group: 16 weight rows (lane = row) x the tile's pairs (BTE / 8 DPAS tiles of 8); the A tiles
    are read row by row (8 block reads each), so the pairs need not be adjacent in memory. */
+#if defined(NO_2D_BLOCK) && BTE != 32
+#error "the 8-wide gathered-tile kernels stage a BTE = 32 row tile (128 work-items x 8 words)"
+#endif
 #ifdef NO_2D_BLOCK
 /* Xe-LPG+ (Arc 140T, 0x7d51): 8-wide DPAS (kq.cl BF_HEAD / BF_STEP, tools/arc140t/dpas8_map.py). A sub-group is 8 weight rows (lane = row),
    a work-group of 128 is 16 sub-groups = the same 128 rows. a[m] = the K pair (2 lane, 2 lane + 1) of pair row m of the tile: one block
    read of 8 uints from its (non-adjacent) row of xb. */
 #define ME_HEAD                                                                                                    \
+    local uint sA[BTE * 32];                                                                                       \
     const int l = get_sub_group_local_id();                                                                        \
     const int tile = get_group_id(0);                                                                              \
     if (tile >= tiles[0]) return;                                                                                  \
     const int4 td = vload4(0, tiles + 4 + 4 * tile);                                                               \
     const int ex = td.x, n = td.z;                                                                                 \
     const int rb = (get_group_id(1) * (get_local_size(0) / 8) + get_sub_group_id()) * 8;                           \
-    if (rb >= R) return;                                                                                           \
     const int r = rb + l, rr = min(r, R - 1), nb = K >> 8;                                                         \
     global const int* pl = plist + td.y;                                                                           \
     float8 C[BTE / 8];                                                                                             \
     for (int i = 0; i < BTE / 8; i++) C[i] = (float8)0.f;
+/* the A tile of the tile's pairs (rows of xb, non-adjacent) staged in local memory every 64 K values, as kq.cl BF_STEP */
 #define ME_STEP(B, k0)                                                                                             \
-    for (int i = 0; i < BTE / 8; i++) {                                                                            \
-        if (8 * i >= n) break;                                                                                     \
-        int8 a;                                                                                                    \
-        for (int m = 0; m < 8; m++)                                                                                \
-            a[m] = (int)intel_sub_group_block_read((global const uint*)(                                           \
-                xb + (long)(pl[min(8 * i + m, n - 1)] / XR) * K + (k0)));                                          \
-        C[i] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, B, C[i]);                                               \
+    {                                                                                                              \
+        if (((k0) & 63) == 0) {                                                                                    \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
+            {                                                                                                      \
+                const int ar = get_local_id(0) >> 2, ap = get_local_id(0) & 3;                                     \
+                uint8 v = (uint8)0;                                                                                \
+                if (ar < n) v = vload8(0, (global const uint*)(xb + (long)(pl[ar] / XR) * K + (k0)) + 8 * ap);     \
+                vstore8(v, 0, sA + ar * 32 + 8 * ap);                                                              \
+            }                                                                                                      \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
+        }                                                                                                          \
+        for (int i = 0; i < BTE / 8; i++) {                                                                        \
+            if (8 * i >= n) break;                                                                                 \
+            int8 a;                                                                                                \
+            for (int m = 0; m < 8; m++) a[m] = (int)sA[(8 * i + m) * 32 + (((k0) & 63) >> 1) + l];                 \
+            C[i] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, B, C[i]);                                           \
+        }                                                                                                          \
     }
 #else
 #define ME_HEAD                                                                                                    \
@@ -412,23 +426,32 @@ kernel void k_moe_gather(global const int* plist, int P, int XR, global const us
    16-wide kernel; the A tile of 8 pairs is a[m] = the K pair (2 lane, 2 lane + 1) of row t0 + 8 q4 + m of xg: one block read of 8 uints
    (rows past the tile's n pairs are 0, as the 2-D read gave). */
 #define MG_HEAD                                                                                                    \
+    local uint sA[BTE * 32];       /* the A tile (BTE rows x 64 K) of the work-group: see kq.cl BF_STEP */             \
     const int l = get_sub_group_local_id();                                                                        \
     const int tile = get_group_id(0);                                                                              \
     if (tile >= tiles[0]) return;                                                                                  \
     const int4 td = vload4(0, tiles + 4 + 4 * tile);                                                               \
     const int ex = td.x, t0 = td.y, n = td.z;                                                                      \
     const int rb = (get_group_id(1) * (get_local_size(0) / 8) + get_sub_group_id()) * 8;                           \
-    if (rb >= R) return;                                                                                           \
     const int r = rb + l, rr = min(r, R - 1), nb = K >> 8, nm = (n + 7) >> 3;                                      \
     float8 C[BTE / 8];                                                                                             \
     for (int i = 0; i < BTE / 8; i++) C[i] = (float8)0.f;
 #define MG_STEP(B, k0)                                                                                             \
     {                                                                                                              \
+        if (((k0) & 63) == 0) {                                                                                    \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
+            {                                                                                                      \
+                const int ar = get_local_id(0) >> 2, ap = get_local_id(0) & 3;                                     \
+                uint8 v = (uint8)0;                                                                                \
+                if (ar < n) v = vload8(0, (global const uint*)(xg + (long)(t0 + ar) * K + (k0)) + 8 * ap);         \
+                vstore8(v, 0, sA + ar * 32 + 8 * ap);                                                              \
+            }                                                                                                      \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
+        }                                                                                                          \
         for (int q4 = 0; q4 < BTE / 8; q4++) {                                                                     \
             if (q4 >= nm) break;                                                                                   \
             int8 a;                                                                                                \
-            for (int m = 0; m < 8; m++)                                                                            \
-                a[m] = 8 * q4 + m < n ? (int)intel_sub_group_block_read((global const uint*)(xg + (long)(t0 + 8 * q4 + m) * K + (k0))) : 0; \
+            for (int m = 0; m < 8; m++) a[m] = (int)sA[(8 * q4 + m) * 32 + (((k0) & 63) >> 1) + l];                \
             C[q4] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, B, C[q4]);                                         \
         }                                                                                                          \
     }

@@ -411,19 +411,35 @@ inline uint bfpair(float a, float b) {
    A tile of 8 tokens is a[m] = the K pair (2 lane, 2 lane + 1) of token row m: one sub-group block read of 8 uints per row. */
 #define REQB __attribute__((intel_reqd_sub_group_size(8)))
 #define BF_HEAD                                                                                                    \
+    local uint sA[BT * 32];       /* the A tile (BT rows x 64 K, bf16) of the work-group, see BF_STEP */                \
     const int l = get_sub_group_local_id(), sgx = get_group_id(1) * (get_local_size(0) / 8) + get_sub_group_id();  \
     const int r = sgx * 8 + l, t0 = get_group_id(0) * BT, nb = K >> 8, rr = min(r, R - 1);                         \
-    if (sgx * 8 >= R) return;                                                                                      \
     float8 C[BT / 8];                                                                                              \
     for (int i = 0; i < BT / 8; i++) C[i] = (float8)0.f;
+/* The 16 sub-groups of a work-group multiply the same BT rows of A: every 64 K values the work-items stage the tile in local memory
+   (a sub-group reading it alone from the cache, 8 weight rows at a time, was the cost of these kernels), the DPAS then read their a[m] from
+   there. The steps of a kernel must run k0 = 0, 16, 32 .. in order, the same for the whole work-group (no work-item leaves early: the
+   rows past R compute on the clamped row and do not store). */
 #define BF_STEP(B, k0)                                                                                             \
     {                                                                                                              \
+        if (((k0) & 63) == 0) {                                                                                    \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
+            {                                                                                                      \
+                const int ar = get_local_id(0) >> 1, ah = get_local_id(0) & 1, bt = t0 + ar;                       \
+                uint8 v0 = (uint8)0, v1 = (uint8)0;                                                                \
+                if (bt < Tp) {                                                                                     \
+                    global const uint* pa = (global const uint*)(xb + (long)bt * K + (k0)) + 16 * ah;              \
+                    v0 = vload8(0, pa);                                                                            \
+                    v1 = vload8(1, pa);                                                                            \
+                }                                                                                                  \
+                vstore8(v0, 0, sA + ar * 32 + 16 * ah);                                                            \
+                vstore8(v1, 1, sA + ar * 32 + 16 * ah);                                                            \
+            }                                                                                                      \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
+        }                                                                                                          \
         for (int bi = 0; bi < BT / 8; bi++) {                                                                      \
             int8 a;                                                                                                \
-            for (int bm = 0; bm < 8; bm++) {                                                                       \
-                const int bt = t0 + 8 * bi + bm;                   /* rows >= Tp read as 0, as the 2-D read does */ \
-                a[bm] = bt < Tp ? (int)intel_sub_group_block_read((global const uint*)(xb + (long)bt * K + (k0))) : 0; \
-            }                                                                                                      \
+            for (int bm = 0; bm < 8; bm++) a[bm] = (int)sA[(8 * bi + bm) * 32 + (((k0) & 63) >> 1) + l];           \
             C[bi] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, B, C[bi]);                                         \
         }                                                                                                          \
     }

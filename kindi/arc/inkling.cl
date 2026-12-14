@@ -337,7 +337,6 @@ REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void ik_gemmg_nv(global const uchar* SC0, global const uchar* QB0, int R, int K, global const int* tiles,
                         global const int* plist, global const ushort* xg, global float* Y, int ystride,
                         global const float* ESC) {
-    local uint sA[32 * 32];                            /* (BTE = 32 rows; R a multiple of 128: no work-item leaves before a barrier) */
     MG_HEAD
     const int nb64 = K >> 6;
     global const uchar* sc = SC0 + ((long)ex * R + rr) * nb64 * 4;
