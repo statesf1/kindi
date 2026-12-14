@@ -105,3 +105,27 @@ size 16; the Bonsai gemv kernels already run that way), so it needs no change, o
   Fix: `ulimit -n "$(ulimit -Hn)"` (hard limit 1,048,576) before the verify step, and `LimitNOFILE=65536` in the unit. (Bonsai has far fewer allocations and never hit it.)
   Also useful: Windows commit headroom was tight (WSL VM reserved 15 GB); `%UserProfile%\.wslconfig` memory=10GB was set during this (optional; delete the file for the default).
 - Run from an LF copy of the branch: `~/.kindi/src-arc140t` (unit PYTHONPATH); refresh it after changing the branch. Model: hard link from /opt/models in `~/.kindi/arc-inkling/model`.
+
+## MEMORY MANAGEMENT todo (updated 2026-12-13 night) and tonight's checkpoint
+### What was measured (PC 31.5 GiB RAM, pagefile 26 GB system-managed, Windows commit limit 56.9 GiB)
+- Device memory is shared system memory. Probe: 17.0 GiB allocates, 17.5 GiB fails (`GPU fill 0x70000003`) when Windows had ~18.6 GiB free; the ceiling follows Windows' free memory (it was >17 GiB at ~20 GiB free).
+- Inkling Q4_K_M = 16.60 GB weights + 0.53 GB buffers (ctx 4096) = 17.13 GB. With it loaded Windows shows only ~3.3-3.7 GiB free and the pagefile at 12-14 GiB: no headroom for other programs.
+- The WSL VM reserves its whole memory as Windows commit (15 GB by default). `.wslconfig` `memory=10GB` is set now (frees ~5 GB of commit; the loader needs little VM RAM).
+- Page cache of the model file (mmap) lives in the VM; `echo 3 > /proc/sys/vm/drop_caches` (root) after a load returns it. Each device allocation holds a file descriptor under WSL2: open-files limit must be raised (done in install_arc.sh + unit).
+- One device allocation above 1 GiB fails unless the relaxed-limits descriptor is used (works; not needed so far). `KINDI_ARC_MEM_MB=19000` overrides fitctx's card size (17.6 GB reported).
+### Rules for now
+- Run ONE big model at a time. Tonight: only `kindi-arc-inkling` is running (the 4B and 9B services were found running together with Inkling at 3.3 GiB free and were stopped, not disabled).
+- All three units are enabled, so they ALL start with WSL: after a Windows restart or `wsl --shutdown` the first thing to do is stop the ones not wanted (`systemctl --user stop kindi-arc-bonsai-4b kindi-arc-bonsai-9b`).
+- Keep Windows free memory above ~3 GiB while Inkling runs; close VS Code windows, browsers.
+### TODO (in order)
+- [ ] Make the units exclusive: `Conflicts=` between kindi-arc-bonsai-4b / -9b / -inkling (and `install_arc.sh` writing it), or disable auto-start for all but one. Currently three can be up at once.
+- [ ] Replace the constant `KINDI_ARC_MEM_MB=19000` with a measured value: at start read Windows/WSL free memory (or run a memprobe pass) and set fitctx's card size from it; refuse to start with a clear message when Windows free memory is under ~2 GiB.
+- [ ] Keep the token embedding (0.46 GiB Q8_0) in host memory/file (rows read per token, as qwen4 does) instead of the card; check `output.weight` (0.46 GiB, needed on the card for the head).
+- [ ] Lower prompt-chunk buffers: `KINDI_ARC_IK_TP` 256 -> 128 (xg/exb/gu scale with it); measure the speed cost.
+- [ ] `install.ps1`: expose `-WslMemoryGB` in the Arc path and set `.wslconfig` sensibly (8-10 GB) when an Arc model needs > 8 GB of the PC; warn when Windows free memory is low before loading.
+- [ ] A watchdog in the service: stop loading when `MemAvailable`/Windows free memory is too low instead of paging the PC into a freeze (the pagefile reached 18 GiB during runs).
+- [ ] Smaller Inkling file (needs new quant decoders) would remove the problem: IQ/Q2-Q3_K decode kernels on the 8-wide path (see the Q2_K_XL table above).
+- [ ] Test `ze_relaxed_allocation_limits` for fewer, larger allocations (fewer fds) if the fd limit ever bites again.
+### Tonight's checkpoint
+- Branch `arc-140t-wsl2` committed and pushed; notes/todo/bug report copied to the Kindi folder. Only the Inkling service is running (port 8115). `.wslconfig` memory=10GB.
+- After a restart: read this file and `ARC140T-PORT-NOTES.md` (section CHECKPOINT); stop extra services; then speed work (prefill GEMMs, attention scalar V loads, decode batching T=2..8) or the memory items above.
