@@ -22,7 +22,8 @@ Branch `arc-140t-wsl2` (local `C:\Users\fossj1\Downloads\kindi-src`, fork `state
 
 ### 2. Port the Inkling kernels to the 8-wide path, tested per kernel (does not need the model to fit)
 - [x] Read `inkling.py`, `inkling.cl`, `ikattn.cl`, `moe.cl`: list below ("Kernel inventory").
-- [ ] `moe.cl`: NVFP4 and Q5_K/Q8_0 grouped expert GEMM (`#ifdef NO_2D_BLOCK`, originals untouched in `#else`). Test: `moetest.py`.
+- [x] `moe.cl` MG_* family (`MG_HEAD`/`MG_STEP` 8-wide under `#ifdef NO_2D_BLOCK`, `moe_gemmg_*` and `ik_gemmg_*` use `REQB`): `iktest` PASS (all 4 gemmg + attention + decode kernels), `moetest` gemmg PASS (rel_err 4e-7..1e-6).
+- [ ] `moe.cl` ME_* family: `moe_gemmb_q4k/q6k/q80` and `gemmb_q80` (moetest FAILs them: rel_err ~1.0, as expected before the port). Test: `moetest.py`.
 - [ ] `ikattn.cl` + `inkling.cl`: attention, loop/DSpark-free path first. Test: `iktest.py`.
 - [ ] Guard out kernels that are not ported (as done for gemmi/gemmc/gemmd/gemmbk) and make `inkling.py` select ported variants for 0x7d51.
 - [ ] After each kernel: commit + push + one line in the notes.
@@ -72,3 +73,8 @@ size 16; the Bonsai gemv kernels already run that way), so it needs no change, o
 - A cheap first milestone: run prefill through the decode (matrix-vector) kernels one token chunk at a time (slow but correct), then port the GEMMs for speed.
 - Measured baseline: `iktest --data` on the unported tree fails to BUILD `inkling.cl` with `-DNO_2D_BLOCK`: only `MG_STEP`'s
   `intel_sub_group_2d_block_read_16b_32r16x1c` is undeclared (7 uses: moe_gemmg_* and ik_gemmg_*). Tests: `python -m kindi.arc.iktest --make DIR` then `--data DIR`; `moetest.py` likewise.
+
+## Port log
+- 2026-12-13 MG_STEP / moe_gemmg_* / ik_gemmg_*: 8-wide branch. `python -m kindi.arc.iktest --data DIR`: IKTEST PASS, 0 fails (incl. nvgu/nvdn/q5gu/q8dn_gemmg_T64 4e-7..1e-6,
+  attn_swa/pf/full 4e-7). `moetest --data`: moe_gemmg_gu_q4k/q80 and down_d4/d6 PASS; still failing, not yet ported: gemmb_q80, moe_gemmb_gu_q4k, moe_gemmb_down_d4/d6, moe_gemmb_gu_q80 (rel_err ~1).
+  Timings (untuned): ik gemmg T64 nv gu 15.7 ms, nv down 6.2 ms, q5k gu 11.4 ms, q8 down 5.1 ms.

@@ -322,6 +322,33 @@ kernel void k_moe_gather(global const int* plist, int P, int XR, global const us
     for (int k = get_local_id(0); k < K / 4; k += get_local_size(0)) d[k] = s[k];
 }
 
+#ifdef NO_2D_BLOCK
+/* Xe-LPG+ (Arc 140T, 0x7d51): 8-wide DPAS, no 2-D block I/O (kq.cl BF_HEAD / BF_STEP, tools/arc140t/dpas8_map.py). A sub-group is
+   8 weight rows (lane = row); a work-group of 128 is 16 sub-groups = the same 128 rows of the grid. B is built per lane as in the
+   16-wide kernel; the A tile of 8 pairs is a[m] = the K pair (2 lane, 2 lane + 1) of row t0 + 8 q4 + m of xg: one block read of 8 uints
+   (rows past the tile's n pairs are 0, as the 2-D read gave). */
+#define MG_HEAD                                                                                                    \
+    const int l = get_sub_group_local_id();                                                                        \
+    const int tile = get_group_id(0);                                                                              \
+    if (tile >= tiles[0]) return;                                                                                  \
+    const int4 td = vload4(0, tiles + 4 + 4 * tile);                                                               \
+    const int ex = td.x, t0 = td.y, n = td.z;                                                                      \
+    const int rb = (get_group_id(1) * (get_local_size(0) / 8) + get_sub_group_id()) * 8;                           \
+    if (rb >= R) return;                                                                                           \
+    const int r = rb + l, rr = min(r, R - 1), nb = K >> 8, nm = (n + 7) >> 3;                                      \
+    float8 C[BTE / 8];                                                                                             \
+    for (int i = 0; i < BTE / 8; i++) C[i] = (float8)0.f;
+#define MG_STEP(B, k0)                                                                                             \
+    {                                                                                                              \
+        for (int q4 = 0; q4 < BTE / 8; q4++) {                                                                     \
+            if (q4 >= nm) break;                                                                                   \
+            int8 a;                                                                                                \
+            for (int m = 0; m < 8; m++)                                                                            \
+                a[m] = 8 * q4 + m < n ? (int)intel_sub_group_block_read((global const uint*)(xg + (long)(t0 + 8 * q4 + m) * K + (k0))) : 0; \
+            C[q4] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, B, C[q4]);                                         \
+        }                                                                                                          \
+    }
+#else
 #define MG_HEAD                                                                                                    \
     const int l = get_sub_group_local_id();                                                                        \
     const int tile = get_group_id(0);                                                                              \
@@ -345,13 +372,14 @@ kernel void k_moe_gather(global const int* plist, int P, int XR, global const us
             C[q4] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, B, C[q4]);                                         \
         }                                                                                                          \
     }
+#endif
 #define MG_STORE                                                                                                   \
     if (r < R)                                                                                                     \
         for (int i = 0; i < BTE / 8; i++)                                                                          \
             for (int m = 0; m < 8; m++)                                                                            \
                 if (8 * i + m < n) Y[(long)plist[t0 + 8 * i + m] * ystride + r] = C[i][m];
 
-REQ __attribute__((reqd_work_group_size(128, 1, 1)))
+REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void moe_gemmg_q4k(global const uchar* QS0, global const uchar* HD0, int R, int K, global const int* tiles,
                           global const int* plist, global const ushort* xg, global float* Y, int ystride) {
     MG_HEAD
@@ -383,7 +411,7 @@ kernel void moe_gemmg_q4k(global const uchar* QS0, global const uchar* HD0, int 
     MG_STORE
 }
 
-REQ __attribute__((reqd_work_group_size(128, 1, 1)))
+REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void moe_gemmg_q6k(global const uchar* QL0, global const uchar* QH0, global const char* SC0,
                           global const ushort* D0, int R, int K, global const int* tiles, global const int* plist,
                           global const ushort* xg, global float* Y, int ystride) {
@@ -419,7 +447,7 @@ kernel void moe_gemmg_q6k(global const uchar* QL0, global const uchar* QH0, glob
     MG_STORE
 }
 
-REQ __attribute__((reqd_work_group_size(128, 1, 1)))
+REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void moe_gemmg_q80(global const char* QS0, global const ushort* D0, int R, int K, global const int* tiles,
                           global const int* plist, global const ushort* xg, global float* Y, int ystride) {
     MG_HEAD
