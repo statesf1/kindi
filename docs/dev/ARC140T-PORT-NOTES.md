@@ -197,3 +197,10 @@ Files from `prism-ml/Ternary-Bonsai-2-{4B,9B}-gguf` (sha256 = catalog.py), gate 
 
 `tools/install_arc.sh --model bonsai-4b|bonsai-9b --no-service --yes`: `kindi verify` PASS for both (104 s, 186 s) with ctx 8192.
 No code change was needed. Prefill is the slow part (compute-bound, load-bound kernels): the next step is speed work.
+
+## Step 9: services (Arc 140T, WSL2)
+
+Bonsai 9B (port 8123) and 4B (port 8122) installed as systemd user services (`kindi-arc-bonsai-9b`, `kindi-arc-bonsai-4b`) with
+`tools/install_arc.sh --model bonsai-9b|bonsai-4b --yes` from an LF copy of the branch at `~/.kindi/src-arc140t` (the unit's PYTHONPATH).
+Default ports: 2B 8121, 4B 8122, 9B 8123. Both can run at once; chat tested on each (9B 11.5 tok/s, 4B 16.6 tok/s through the API, kernels untuned).
+Stopped from the Kindi Monitor, 4B tested alone: OK. Next target: Inkling-2-Mini (moe.cl and the attention/gemm kernels it uses are still 16-wide).
