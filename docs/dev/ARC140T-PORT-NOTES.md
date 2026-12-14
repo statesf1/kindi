@@ -183,3 +183,17 @@ install.ps1's Console, status check and printed `OPENAI_BASE_URL` hint read (bef
 The Intel block (sysfs loop, WSL2 id from `KINDI_ARC_DID`, else the Level Zero probe in `kindi/cards.py` via `src_dir`) now runs
 before the "WSL2: no GPU that Kindi can use" message, which is printed only when no Intel Arc GPU was found or `--gpu cpu` is set.
 Tested in the Kindi distro with `--dry-run` (no env var): auto picks the Arc engine with a consistent message; `--gpu cpu` keeps the CPU wording.
+
+## Step 8: Bonsai 4B and 9B (Arc 140T, WSL2, untuned kernels)
+
+Files from `prism-ml/Ternary-Bonsai-2-{4B,9B}-gguf` (sha256 = catalog.py), gate with `kindi/reference-{4b,9b}.json`
+(`bonsairun ... --ctx 4096 --speed 32 --prefill 256,1024`):
+
+| model | gate | on card | decode | prefill (256 / 1024) |
+|---|---|---|---|---|
+| 2B | 192/192, 0 misses | 0.67 GB | 25.4 ms = 39.3 tok/s | 120 / 111 tok/s |
+| 4B | 190/192, 2 near-tie, 0 hard | 1.37 GB | 50.7 ms = 19.7 tok/s | 45 / 44 tok/s |
+| 9B | 165/165, 0 misses | 2.30 GB | 75.2 ms = 13.3 tok/s | 21 / 21 tok/s |
+
+`tools/install_arc.sh --model bonsai-4b|bonsai-9b --no-service --yes`: `kindi verify` PASS for both (104 s, 186 s) with ctx 8192.
+No code change was needed. Prefill is the slow part (compute-bound, load-bound kernels): the next step is speed work.
