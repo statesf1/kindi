@@ -1,0 +1,131 @@
+# TODO: make Inkling-2-Mini run on the Arc 140T (WSL2, 31 GB RAM shared with the GPU)
+
+Checkpoint file: if the PC freezes or restarts, read this and `docs/dev/ARC140T-PORT-NOTES.md`, then continue at the first unchecked item.
+Branch `arc-140t-wsl2` (local `C:\Users\fossj1\Downloads\kindi-src`, fork `statesf1/kindi`). Commit and push after every item.
+
+## State at the start (2026-12-13)
+- Bonsai 2B/4B/9B work (gate PASS, services on ports 8121/8122/8123). Kernels ported to the 8-wide DPAS form (`-DNO_2D_BLOCK`).
+- Inkling-2-Mini is NOT ported: `moe.cl`, `inkling.cl`, `ikattn.cl` are still the 16-wide Battlemage kernels.
+- Memory: PC 31 GB; WSL gets 15 GB (default half); Level Zero reports 16.4 GiB device memory (probably Windows' shared-GPU cap).
+- Files (unsloth/Inkling-2-Mini-GGUF): `UD-Q4_K_M` 16.61 GB (the one the engine reads: experts NVFP4 + Q5_K gate/up, NVFP4 + Q8_0 down,
+  attn_q/embed/output Q8_0). `UD-Q2_K_XL` 9.14 GB does NOT load: experts IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S, down type 42/NVFP4/MXFP4,
+  attn Q6_K/Q5_K/Q4_K/IQ3_XXS, embd IQ4_XS, output Q4_K. `kindi/arc/inkling.py` raises ValueError for any expert type except
+  gate_up NVFP4|Q5_K and down NVFP4|Q8_0. No IQ2_M in the unsloth repo (AtomicChat/...AD-IQ2_M 8.67 GB is third-party, same problem).
+- Tool to read GGUF tensor types from the first 12 MB of a remote file: see "Header scan" at the end.
+
+## Plan
+### 1. Measure the real memory ceiling (no porting)
+- [x] (first results below, 2026-12-13) `tools/arc140t/memprobe.py`: ctypes Level Zero, allocate until failure with `zeMemAllocDevice`, `zeMemAllocHost`, `zeMemAllocShared`
+      (chunks of 512 MiB, free at the end; also report `maxMemAllocSize` and the single-allocation limit). Run it with WSL memory at 15 GB and at 24 GB.
+- [ ] Set `memory=24GB` in `%UserProfile%\.wslconfig` (`install.ps1 -WslMemoryGB 24` does it; needs `wsl --shutdown`); close memory-heavy Windows apps.
+- [ ] Record the numbers in ARC140T-PORT-NOTES.md. Decision: can weights live in host/shared memory beyond the device cap?
+
+### 2. Port the Inkling kernels to the 8-wide path, tested per kernel (does not need the model to fit)
+- [x] Read `inkling.py`, `inkling.cl`, `ikattn.cl`, `moe.cl`: list below ("Kernel inventory").
+- [x] `moe.cl` MG_* family (`MG_HEAD`/`MG_STEP` 8-wide under `#ifdef NO_2D_BLOCK`, `moe_gemmg_*` and `ik_gemmg_*` use `REQB`): `iktest` PASS (all 4 gemmg + attention + decode kernels), `moetest` gemmg PASS (rel_err 4e-7..1e-6).
+- [x] (done, see Port log) `moe.cl` ME_* family: `moe_gemmb_q4k/q6k/q80` and `gemmb_q80` (moetest FAILs them: rel_err ~1.0, as expected before the port). Test: `moetest.py`.
+- [ ] `ikattn.cl` + `inkling.cl`: attention, loop/DSpark-free path first. Test: `iktest.py`.
+- [ ] Guard out kernels that are not ported (as done for gemmi/gemmc/gemmd/gemmbk) and make `inkling.py` select ported variants for 0x7d51.
+- [ ] After each kernel: commit + push + one line in the notes.
+
+### 3. Fit the model (cheapest first)
+- [ ] Q4_K_M as it is (15.5 GiB): only if step 1 allows host/shared memory for weights, or part stays in the file (the token embedding is already read per row).
+- [ ] Keep context at 4096-8192 (KV cache small).
+- [ ] If still too big: requantize/accept another file; each new type needs a decode kernel on the 8-wide path (Q4_K/Q6_K reuse `gemm_q4k`/`gemm_q6k`).
+- [ ] Scan other candidates' headers (unsloth IQ4_XS, Q3_K_XL, IQ3_XXS; AtomicChat `AD-*`) for files that use only types the engine/ported kernels read.
+
+### 4. Gate and serve
+- [ ] Gate against the llama.cpp reference (`kindi/reference-inkling2-mini.json`): `inkrun.py` / `kindi verify`. Third-party GGUFs are untrusted until they pass.
+- [ ] `tools/install_arc.sh --model inkling` accepts 0x7d51 (it currently refuses it: only bonsai-* on the 140T; remove that rule once it works).
+- [ ] Service on its own port (8115, the installer default), `install.json` entry, notes, commit, push.
+
+### Expectations / risks
+- Decode: a few tok/s at best (MoE, ~16 GB read per full expert set, bandwidth ~50-90 GB/s). Prefill slow (0.2-0.7 TFLOPS so far).
+- Windows + WSL + GPU share the 31 GB: model ~16 GB leaves ~15 GB for everything else. Loading repacks through host RAM (transient extra).
+- A freeze/restart: `/opt` in the Kindi distro survives (models, `/opt/kindi-cache`); `/tmp` does not. Services: `~/.kindi/src-arc140t` is the LF copy used by the units.
+
+## Header scan (remote GGUF tensor types)
+Range-GET the first 12 MB and parse (GGUF v3: magic, version, n_tensors, n_kv, kv pairs, tensor infos). Script used in the session:
+`tools/arc140t/ggufscan.py URL` printing, per tensor kind (blk.N. stripped), a count by ggml type. Recreate it if needed (type ids: 0 F32, 1 F16, 2 Q4_0, 8 Q8_0,
+10 Q2_K, 12 Q4_K, 13 Q5_K, 14 Q6_K, 16 IQ2_XXS, 17 IQ2_XS, 18 IQ3_XXS, 19 IQ1_S, 20 IQ4_NL, 21 IQ3_S, 22 IQ2_S, 23 IQ4_XS, 29 IQ1_M, 30 BF16, 39 MXFP4, 40 NVFP4).
+
+## Memory probe results (WSL 15 GB VM, PC 31.5 GB, Windows free 13-18 GB; Bonsai services stopped; `tools/arc140t/memprobe.py`, `winfree.ps1`)
+- `maxMemAllocSize` = 1.00 GiB: ONE device allocation above 1 GiB fails (0x78000009 UNSUPPORTED_SIZE, tried 2 and 4 GiB). Big tensors
+  (Inkling experts) must be split into buffers of at most 1 GiB each.
+- Device memory in 512 MiB chunks, each touched by a GPU fill: 6, 12, 15 and **17 GiB all succeed** (cap reached, no failure); Windows free memory and
+  its pagefile did not rise noticeably (3.4 -> 4.3 GiB pagefile), the Windows GPU counters do not show the WSL allocations. So the 16.4 GiB from clinfo is not a hard cap.
+- Host-pinned (`zeMemAllocHost`): fails at 7.5 GiB (0x70000002, out of host memory): limited by the WSL VM.
+- Shared (`zeMemAllocShared`): 8 GiB ok (cap of that run).
+
+## Kernel inventory for the 8-wide port (read 2026-12-13)
+Only the matrix (DPAS) kernels need work. Everything else is plain OpenCL with sub-group reductions at SGS = 16 (the 140T supports sub-group
+size 16; the Bonsai gemv kernels already run that way), so it needs no change, only a test.
+
+| File | Needs the port | No change needed (test only) |
+|---|---|---|
+| `ikattn.cl` | none: `ik_prep`, `ik_attn`, `ik_attn_pf`, `ik_attn_merge` use only `sub_group_reduce_*`/`broadcast` | all four (run `iktest`) |
+| `inkling.cl` | `ik_gemmg_nv`, `ik_gemmg_q5k`, `ik_gemmg_q80` (prompt/prefill expert GEMMs: use `MG_HEAD`/`MG_STEP`/`MG_STORE` from moe.cl) | `ik_quant32`, `ik_q80_*`, `ik_nv_pairs`, `ik_q80_pairs`, `ik_q5k_pairs`, `ik_embed`, `ik_rms`, `ik_mix`, `ik_ctrl_*`, `ik_gemv_*`, `ik_tobf16`, `ik_conv`, `ik_route`, `ik_situ`, `ik_comb`, `ik_add`, `ik_head_argmax` |
+| `moe.cl` | macro family `MG_*` (`MG_STEP` = `intel_sub_group_2d_block_read_16b_32r16x1c` + 16-wide `bf16_bf16_matrix_mad_k16`); family `ME_*` = `moe_gemmb_q4k/q6k/q80` (block-read + 16-wide mad: compiles, wrong results); `moe_gemmg_q4k/q6k/q80` | `gemv_q80_*`, `gemmb_q80`?, `k_gemv_f32`, `k_topk`, `moe_q4k/q6k/q80` (decode gemv), `k_moe_comb`, `k_moe_tiles`, `k_moe_gather`, `k_gemv_f32t/r` |
+
+- The decode path (`TMAX = 8`, the `ik_q80_N` / `moe_q*` matrix-vector kernels) is NOT matrix-engine code: decode should work with no kernel change.
+- Prefill (long prompts) uses the `*_gemmg_*` / `*_gemmb_*` expert GEMMs: port those with the same recipe as Bonsai (8-wide DPAS, A tile from
+  `intel_sub_group_block_read`, B built per lane from the dequantized weights; `B[v]` of lane n = K pair (2v,2v+1) of column n).
+- A cheap first milestone: run prefill through the decode (matrix-vector) kernels one token chunk at a time (slow but correct), then port the GEMMs for speed.
+- Measured baseline: `iktest --data` on the unported tree fails to BUILD `inkling.cl` with `-DNO_2D_BLOCK`: only `MG_STEP`'s
+  `intel_sub_group_2d_block_read_16b_32r16x1c` is undeclared (7 uses: moe_gemmg_* and ik_gemmg_*). Tests: `python -m kindi.arc.iktest --make DIR` then `--data DIR`; `moetest.py` likewise.
+
+## Port log
+- 2026-12-13 MG_STEP / moe_gemmg_* / ik_gemmg_*: 8-wide branch. `python -m kindi.arc.iktest --data DIR`: IKTEST PASS, 0 fails (incl. nvgu/nvdn/q5gu/q8dn_gemmg_T64 4e-7..1e-6,
+  attn_swa/pf/full 4e-7). `moetest --data`: moe_gemmg_gu_q4k/q80 and down_d4/d6 PASS; still failing, not yet ported: gemmb_q80, moe_gemmb_gu_q4k, moe_gemmb_down_d4/d6, moe_gemmb_gu_q80 (rel_err ~1).
+  Timings (untuned): ik gemmg T64 nv gu 15.7 ms, nv down 6.2 ms, q5k gu 11.4 ms, q8 down 5.1 ms.
+- 2026-12-13 ME_* family (`ME_HEAD`/`ME_STEP` 8-wide, `moe_gemmb_q4k/q6k/q80`) and `gemmb_q80` (its BF_* macros were already 8-wide; the kernel only needed `REQB`):
+  `moetest --data`: MOETEST PASS, 0 fails (gemmb_q80 5e-7, moe_gemmb gu_q4k 1e-6, down_d4/d6 4e-7, gu_q80 1e-6); `iktest`: PASS. All matrix kernels of moe.cl/inkling.cl/ikattn.cl now run on the 140T.
+  Next: step 3 (loader: slice tensors into buffers of at most 1 GiB; fit the 15.5 GiB Q4_K_M), then the Inkling engine run (`inkrun.py`) against the reference.
+- 2026-12-13 1 GiB single-allocation limit: NOT a problem for the Q4_K_M. The largest tensors are token_embd/output (0.46 GiB each) and the expert gate_up planes (<= 0.44 GiB per layer);
+  nothing needs slicing. Also: `zeMemAllocDevice` with `ze_relaxed_allocation_limits_exp_desc_t` (pNext stype 0x00020001, flags 1) allows single allocations of 2/3/5 GiB on this GPU
+  (`memprobe.py --relaxed`), so a bigger tensor could use it. Next: download Inkling-2-Mini-UD-Q4_K_M.gguf to /opt/models (sha256 78fcedcf...), `inkrun MODEL --gate --speed 16 --ctx 4096`.
+
+## Inkling-2-Mini runs on the Arc 140T (2026-12-13)
+- `Inkling-2-Mini-UD-Q4_K_M.gguf` (sha256 verified; downloaded in the Kindi distro to /opt/models, resumed after a network failure) loads: 24 layers, 16.60 GB weights + buffers = 17.13 GB
+  on the card at ctx 4096, load 54-140 s. `fitctx` refused it first (card reports 17.6 GB, reserve 640 MB + 2 %): run with `KINDI_ARC_MEM_MB=19000`
+  (memprobe showed 17 GiB device allocations work). Windows pagefile rose by ~10 GiB while it ran (free RAM stayed 17-20 GiB): memory is tight.
+- GATE (kindi/reference-inkling2-mini.json, 8 cases incl. the 1,456-token long_swa_1060): prompt-chunk path (ported gemmb/gemmg/attn_pf kernels) PASS 523/528, 5 near-tie, 0 hard;
+  decode path PASS 523/528, 5 near-tie, 0 hard.
+- Speed (untuned): decode 113 ms/token = 8.8 tok/s (T=2: 179 ms, T=4: 328 ms, T=8: 590 ms); prefill 38 tok/s on the 1,456-token prompt.
+- BUG FOUND on the way: the kernel cache key (ze.compile_cl) hashed only the main .cl file, not its #includes. After editing moe.cl/kq.cl a stale inkling.cl binary (old 16-wide
+  gemmb_q80) was reused: prompt path wrong from layer 0 (rel_err ~1), while iktest passed (it does not run gemmb_q80). Fixed: the key now covers the included files (`ze._included`).
+  Tools: `tools/arc140t/ik_pfdiff.py` (decode vs prompt path, per layer visit), `ik_gemmb_shapes.py` (Q8M.gemmb vs Mat8 vs numpy on Inkling shapes).
+- Next: install/serve (tools/install_arc.sh `--model inkling` on 0x7d51 with KINDI_ARC_MEM_MB, service), speed work (prefill and decode), then smaller files (needs new quant decoders).
+
+## Inkling installed as a service (2026-12-13)
+- `tools/install_arc.sh --model inkling --yes` on the 140T: kindi verify PASS (523/528, 0 hard misses, 277 s), systemd user service `kindi-arc-inkling` on **port 8115**, ctx 4096,
+  `KINDI_ARC_MEM_MB=19000` in the service environment. Chat through `http://localhost:8115/v1` works (21-token prompt 1.6 s, 8.2 tok/s). `~/.kindi/install.json` lists it with the 4B/9B.
+- FIRST FAILURES and their cause: `zeMemAllocDevice 0x70000003` (out of device memory) in `_buffers` during `kindi verify` as the login user, while the same load as root worked. Not memory:
+  the soft limit of OPEN FILES was 1,024 for the login shell (root had 10,240). Under WSL2/dxg each device allocation holds a file descriptor and Inkling makes ~750 allocations.
+  Fix: `ulimit -n "$(ulimit -Hn)"` (hard limit 1,048,576) before the verify step, and `LimitNOFILE=65536` in the unit. (Bonsai has far fewer allocations and never hit it.)
+  Also useful: Windows commit headroom was tight (WSL VM reserved 15 GB); `%UserProfile%\.wslconfig` memory=10GB was set during this (optional; delete the file for the default).
+- Run from an LF copy of the branch: `~/.kindi/src-arc140t` (unit PYTHONPATH); refresh it after changing the branch. Model: hard link from /opt/models in `~/.kindi/arc-inkling/model`.
+
+## MEMORY MANAGEMENT todo (updated 2026-12-13 night) and tonight's checkpoint
+### What was measured (PC 31.5 GiB RAM, pagefile 26 GB system-managed, Windows commit limit 56.9 GiB)
+- Device memory is shared system memory. Probe: 17.0 GiB allocates, 17.5 GiB fails (`GPU fill 0x70000003`) when Windows had ~18.6 GiB free; the ceiling follows Windows' free memory (it was >17 GiB at ~20 GiB free).
+- Inkling Q4_K_M = 16.60 GB weights + 0.53 GB buffers (ctx 4096) = 17.13 GB. With it loaded Windows shows only ~3.3-3.7 GiB free and the pagefile at 12-14 GiB: no headroom for other programs.
+- The WSL VM reserves its whole memory as Windows commit (15 GB by default). `.wslconfig` `memory=10GB` is set now (frees ~5 GB of commit; the loader needs little VM RAM).
+- Page cache of the model file (mmap) lives in the VM; `echo 3 > /proc/sys/vm/drop_caches` (root) after a load returns it. Each device allocation holds a file descriptor under WSL2: open-files limit must be raised (done in install_arc.sh + unit).
+- One device allocation above 1 GiB fails unless the relaxed-limits descriptor is used (works; not needed so far). `KINDI_ARC_MEM_MB=19000` overrides fitctx's card size (17.6 GB reported).
+### Rules for now
+- Run ONE big model at a time. Tonight: only `kindi-arc-inkling` is running (the 4B and 9B services were found running together with Inkling at 3.3 GiB free and were stopped, not disabled).
+- All three units are enabled, so they ALL start with WSL: after a Windows restart or `wsl --shutdown` the first thing to do is stop the ones not wanted (`systemctl --user stop kindi-arc-bonsai-4b kindi-arc-bonsai-9b`).
+- Keep Windows free memory above ~3 GiB while Inkling runs; close VS Code windows, browsers.
+### TODO (in order)
+- [ ] Make the units exclusive: `Conflicts=` between kindi-arc-bonsai-4b / -9b / -inkling (and `install_arc.sh` writing it), or disable auto-start for all but one. Currently three can be up at once.
+- [ ] Replace the constant `KINDI_ARC_MEM_MB=19000` with a measured value: at start read Windows/WSL free memory (or run a memprobe pass) and set fitctx's card size from it; refuse to start with a clear message when Windows free memory is under ~2 GiB.
+- [ ] Keep the token embedding (0.46 GiB Q8_0) in host memory/file (rows read per token, as qwen4 does) instead of the card; check `output.weight` (0.46 GiB, needed on the card for the head).
+- [ ] Lower prompt-chunk buffers: `KINDI_ARC_IK_TP` 256 -> 128 (xg/exb/gu scale with it); measure the speed cost.
+- [ ] `install.ps1`: expose `-WslMemoryGB` in the Arc path and set `.wslconfig` sensibly (8-10 GB) when an Arc model needs > 8 GB of the PC; warn when Windows free memory is low before loading.
+- [ ] A watchdog in the service: stop loading when `MemAvailable`/Windows free memory is too low instead of paging the PC into a freeze (the pagefile reached 18 GiB during runs).
+- [ ] Smaller Inkling file (needs new quant decoders) would remove the problem: IQ/Q2-Q3_K decode kernels on the 8-wide path (see the Q2_K_XL table above).
+- [ ] Test `ze_relaxed_allocation_limits` for fewer, larger allocations (fewer fds) if the fd limit ever bites again.
+### Tonight's checkpoint
+- Branch `arc-140t-wsl2` committed and pushed; notes/todo/bug report copied to the Kindi folder. Only the Inkling service is running (port 8115). `.wslconfig` memory=10GB.
+- After a restart: read this file and `ARC140T-PORT-NOTES.md` (section CHECKPOINT); stop extra services; then speed work (prefill GEMMs, attention scalar V loads, decode batching T=2..8) or the memory items above.
