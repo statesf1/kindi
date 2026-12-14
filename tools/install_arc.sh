@@ -308,6 +308,9 @@ if [ "$MODEL_KEY" = a3b ] && [ $MTP = 1 ] && [ ! -f "$DIR/model/qwen35moe-mtp-q8
 fi
 
 # ---- 5. the pack and the gate
+# Under WSL2 (dxg) every device allocation holds a file descriptor: the models with hundreds of tensor planes (Inkling-2-Mini: ~750
+# allocations) exceed the usual soft limit of 1,024 open files, and the last allocations fail with "out of device memory" (0x70000003).
+ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 if [ ! -f "$DIR/pack/kindi_pack.json" ] || [ $FORCE = 1 ]; then
     run env PYTHONPATH="$HERE" "$PY" -m kindi arc pack "$GGUF" "$DIR/pack"
 fi
@@ -368,6 +371,7 @@ WorkingDirectory=$HERE
 Environment=$SVC_ENV PYTHONPATH=$HERE
 ExecStart=$PY -m kindi serve --host 127.0.0.1 --port $PORT
 Restart=on-failure
+LimitNOFILE=65536
 TimeoutStartSec=1800
 [Install]
 WantedBy=default.target

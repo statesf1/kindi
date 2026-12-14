@@ -96,3 +96,12 @@ size 16; the Bonsai gemv kernels already run that way), so it needs no change, o
   gemmb_q80) was reused: prompt path wrong from layer 0 (rel_err ~1), while iktest passed (it does not run gemmb_q80). Fixed: the key now covers the included files (`ze._included`).
   Tools: `tools/arc140t/ik_pfdiff.py` (decode vs prompt path, per layer visit), `ik_gemmb_shapes.py` (Q8M.gemmb vs Mat8 vs numpy on Inkling shapes).
 - Next: install/serve (tools/install_arc.sh `--model inkling` on 0x7d51 with KINDI_ARC_MEM_MB, service), speed work (prefill and decode), then smaller files (needs new quant decoders).
+
+## Inkling installed as a service (2026-12-13)
+- `tools/install_arc.sh --model inkling --yes` on the 140T: kindi verify PASS (523/528, 0 hard misses, 277 s), systemd user service `kindi-arc-inkling` on **port 8115**, ctx 4096,
+  `KINDI_ARC_MEM_MB=19000` in the service environment. Chat through `http://localhost:8115/v1` works (21-token prompt 1.6 s, 8.2 tok/s). `~/.kindi/install.json` lists it with the 4B/9B.
+- FIRST FAILURES and their cause: `zeMemAllocDevice 0x70000003` (out of device memory) in `_buffers` during `kindi verify` as the login user, while the same load as root worked. Not memory:
+  the soft limit of OPEN FILES was 1,024 for the login shell (root had 10,240). Under WSL2/dxg each device allocation holds a file descriptor and Inkling makes ~750 allocations.
+  Fix: `ulimit -n "$(ulimit -Hn)"` (hard limit 1,048,576) before the verify step, and `LimitNOFILE=65536` in the unit. (Bonsai has far fewer allocations and never hit it.)
+  Also useful: Windows commit headroom was tight (WSL VM reserved 15 GB); `%UserProfile%\.wslconfig` memory=10GB was set during this (optional; delete the file for the default).
+- Run from an LF copy of the branch: `~/.kindi/src-arc140t` (unit PYTHONPATH); refresh it after changing the branch. Model: hard link from /opt/models in `~/.kindi/arc-inkling/model`.
