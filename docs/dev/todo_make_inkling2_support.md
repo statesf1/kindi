@@ -81,3 +81,6 @@ size 16; the Bonsai gemv kernels already run that way), so it needs no change, o
 - 2026-12-13 ME_* family (`ME_HEAD`/`ME_STEP` 8-wide, `moe_gemmb_q4k/q6k/q80`) and `gemmb_q80` (its BF_* macros were already 8-wide; the kernel only needed `REQB`):
   `moetest --data`: MOETEST PASS, 0 fails (gemmb_q80 5e-7, moe_gemmb gu_q4k 1e-6, down_d4/d6 4e-7, gu_q80 1e-6); `iktest`: PASS. All matrix kernels of moe.cl/inkling.cl/ikattn.cl now run on the 140T.
   Next: step 3 (loader: slice tensors into buffers of at most 1 GiB; fit the 15.5 GiB Q4_K_M), then the Inkling engine run (`inkrun.py`) against the reference.
+- 2026-12-13 1 GiB single-allocation limit: NOT a problem for the Q4_K_M. The largest tensors are token_embd/output (0.46 GiB each) and the expert gate_up planes (<= 0.44 GiB per layer);
+  nothing needs slicing. Also: `zeMemAllocDevice` with `ze_relaxed_allocation_limits_exp_desc_t` (pNext stype 0x00020001, flags 1) allows single allocations of 2/3/5 GiB on this GPU
+  (`memprobe.py --relaxed`), so a bigger tensor could use it. Next: download Inkling-2-Mini-UD-Q4_K_M.gguf to /opt/models (sha256 78fcedcf...), `inkrun MODEL --gate --speed 16 --ctx 4096`.

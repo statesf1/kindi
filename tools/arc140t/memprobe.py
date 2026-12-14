@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """How much memory can the Arc 140T (shared with the system) really use? Level Zero through ctypes, no numpy.
 
-    python3 memprobe.py MODE [--cap-gib N] [--chunk-mib M] [--min-avail-gib G] [--no-touch] [--hold-s S]
+    python3 memprobe.py MODE [--cap-gib N] [--chunk-mib M] [--min-avail-gib G] [--no-touch] [--hold-s S] [--relaxed]
 
 MODE: device | host | shared. Allocates CHUNK MiB at a time and TOUCHES each chunk (a GPU fill; the CPU for host/shared memory too),
 because Windows may commit the pages only when they are used. Stops at the first failure, at the CAP, or when the WSL VM's
@@ -52,7 +52,7 @@ def main():
     def opt(name, default):
         return type(default)(a[a.index(name) + 1]) if name in a else default
     cap = int(opt("--cap-gib", 12.0) * GiB); chunk = int(opt("--chunk-mib", 512) * (1 << 20))
-    min_avail = int(opt("--min-avail-gib", 1.5) * GiB); touch = "--no-touch" not in a
+    min_avail = int(opt("--min-avail-gib", 1.5) * GiB); touch = "--no-touch" not in a; relaxed = "--relaxed" in a
     L = ctypes.CDLL(os.environ.get("KINDI_ZE_LIB", "libze_loader.so.1"))
     def ck(r, what):
         if r != 0:
@@ -83,6 +83,8 @@ def main():
         if av < min_avail:
             stop = "WSL MemAvailable %.2f GiB < %.2f" % (av / GiB, min_avail / GiB); break
         p = P(); dd = MemDesc(0x15, None, 0, 0); hd = Desc(0x16, None, 0)
+        if relaxed:   # ze_relaxed_allocation_limits_exp_desc_t (ZE_STRUCTURE_TYPE 0x00020001, flag MAX_SIZE = 1): one allocation above maxMemAllocSize
+            rx = Desc(0x00020001, None, 1); dd.pNext = ctypes.cast(ctypes.pointer(rx), P)
         if mode == "device":
             r = L.zeMemAllocDevice(ctx, ctypes.byref(dd), ctypes.c_size_t(chunk), ctypes.c_size_t(4096), dev, ctypes.byref(p))
         elif mode == "host":
