@@ -322,6 +322,64 @@ kernel void ik_tobf16(global const float* x, long n, global ushort* xb) {
             for (int m = 0; m < 8; m++)                                                                            \
                 if (8 * i + m < n) Y[(long)plist[t0 + 8 * i + m] * ystride + r] = C[i][m] * (SCL);
 
+#ifdef NO_2D_BLOCK
+/* two bf16 (the 2x FP4 values 0 1 2 3 4 6 8 12 with the sign) from the low nibbles of bytes 0 and 1 of x, in bit operations: for
+   a magnitude m >= 2 the bf16 bits are 0x3F80 + 64 m, m = 1 is 0x3F80 (1.0), m = 0 is 0. The block scale is applied to the
+   accumulator after the matrix product (the product of the two is exact in bf16 as well, so the results are those of the
+   per-value scaling, up to the order of the fp32 sums) */
+inline uint fp4pair(uint x) {
+    const uint p = (x & 0xFu) | ((x << 8) & 0x000F0000u), m = p & 0x00070007u;
+    const uint M = (((m >> 1) | (m >> 2)) & 0x00010001u) * 0xFFFFu;
+    const uint bits = ((0x3F803F80u + (m << 6)) & M) | (((m & 0x00010001u) * 0x3F80u) & ~M);
+    return bits | ((p & 0x00080008u) << 12);
+}
+REQB __attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void ik_gemmg_nv(global const uchar* SC0, global const uchar* QB0, int R, int K, global const int* tiles,
+                        global const int* plist, global const ushort* xg, global float* Y, int ystride,
+                        global const float* ESC) {
+    local uint sA[32 * 32];                            /* (BTE = 32 rows; R a multiple of 128: no work-item leaves before a barrier) */
+    MG_HEAD
+    const int nb64 = K >> 6;
+    global const uchar* sc = SC0 + ((long)ex * R + rr) * nb64 * 4;
+    global const uchar* qb = QB0 + ((long)ex * R + rr) * nb64 * 32;
+    for (int b = 0; b < nb64; b++) {
+        const uint4 q0 = vload4(0, (global const uint*)(qb + 32 * b)), q1 = vload4(1, (global const uint*)(qb + 32 * b));
+        const uint dw[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+        int8 B4[4];
+        float d4[4];
+        for (int s = 0; s < 4; s++) {
+            d4[s] = ue4m3(sc[4 * b + s]);
+            const uint w0 = dw[2 * s], w1 = dw[2 * s + 1];
+            B4[s][0] = (int)fp4pair(w0);        B4[s][1] = (int)fp4pair(w0 >> 16);
+            B4[s][2] = (int)fp4pair(w1);        B4[s][3] = (int)fp4pair(w1 >> 16);
+            B4[s][4] = (int)fp4pair(w0 >> 4);   B4[s][5] = (int)fp4pair(w0 >> 20);
+            B4[s][6] = (int)fp4pair(w1 >> 4);   B4[s][7] = (int)fp4pair(w1 >> 20);
+        }
+        /* the A tile (BTE rows x the 64 K values of this block, bf16) is shared by the 16 sub-groups of the group: the
+           work-items load it once into local memory (a sub-group alone read it from the cache 8 rows of weights at a time:
+           the cost of the kernel) */
+        barrier(CLK_LOCAL_MEM_FENCE);
+        {
+            const int tid = get_local_id(0), ar = tid >> 2, ap = tid & 3;
+            uint8 v = (uint8)0;
+            if (ar < n) v = vload8(0, (global const uint*)(xg + (long)(t0 + ar) * K + 64 * b) + 8 * ap);
+            vstore8(v, 0, sA + ar * 32 + 8 * ap);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (int q4 = 0; q4 < BTE / 8; q4++) {
+            if (q4 < nm) {
+                for (int s = 0; s < 4; s++) {
+                    int8 a;
+                    for (int m = 0; m < 8; m++) a[m] = (int)sA[(8 * q4 + m) * 32 + 8 * s + l];
+                    C[q4] += intel_sub_group_bf16_bf16_matrix_mad_k16(a, B4[s], (float8)0.f) * d4[s];
+                }
+            }
+        }
+    }
+    IG_STORE(ESC ? ESC[ex] : 1.f)
+}
+#else
 REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void ik_gemmg_nv(global const uchar* SC0, global const uchar* QB0, int R, int K, global const int* tiles,
                         global const int* plist, global const ushort* xg, global float* Y, int ystride,
@@ -347,6 +405,7 @@ kernel void ik_gemmg_nv(global const uchar* SC0, global const uchar* QB0, int R,
     }
     IG_STORE(ESC ? ESC[ex] : 1.f)
 }
+#endif
 
 REQB __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void ik_gemmg_q5k(global const uchar* W0, int R, int K, global const int* tiles, global const int* plist,
