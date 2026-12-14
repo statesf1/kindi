@@ -129,3 +129,11 @@ size 16; the Bonsai gemv kernels already run that way), so it needs no change, o
 ### Tonight's checkpoint
 - Branch `arc-140t-wsl2` committed and pushed; notes/todo/bug report copied to the Kindi folder. Only the Inkling service is running (port 8115). `.wslconfig` memory=10GB.
 - After a restart: read this file and `ARC140T-PORT-NOTES.md` (section CHECKPOINT); stop extra services; then speed work (prefill GEMMs, attention scalar V loads, decode batching T=2..8) or the memory items above.
+
+## Inkling tuning baseline (branch arc140t-perf, 2026-12-13)
+`python -m kindi.arc.moeprof --inkling MODEL --T 1,64 --pos 1024 --reps 10 --ctx 4096` (KINDI_ARC_MEM_MB=19000; stop the service first).
+- Decode T=1: whole 135 ms. `ik_nv_pairs` 64.6 ms (52%, 88 calls x 734 us: NVFP4 expert gate/up+down GEMV), `ik_q80_1` 16.4 ms (13%, 289 x 57 us),
+  `ik_attn` 9.6 ms (8%), `ik_gemv_f32` 7.4 ms (6%), everything else < 4 ms each.
+- Prefill T=64: whole 1865 ms. `ik_gemmg_nv` 852 ms (43%, 88 x 9.7 ms), `gemmb_q80` 753 ms (38%, 288 x 2.6 ms), `ik_attn_pf` 198 ms (10%),
+  `ik_gemmg_q5k` 47 ms (2%).
+- Targets, in order: ik_nv_pairs (bandwidth bound: bytes read per call vs ~60-90 GB/s), gemmb_q80 + ik_gemmg_nv (DPAS tiling / SLM reuse), ik_attn_pf.
