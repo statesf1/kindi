@@ -154,3 +154,7 @@ size 16; the Bonsai gemv kernels already run that way), so it needs no change, o
 - The model is trained for 1,048,576; the engine's cost is the KV of the 8 full-attention visits (~32 KB/token; the 40 sliding-window visits are a fixed ring). ctx 16384 = 17.57 GB on the card (4096 = 17.13), fits `KINDI_ARC_MEM_MB=19000` without fitctx reducing it (room for ~28K).
 - Test (`longctx.py`: the 1,456-token reference prompt repeated to 16,000 tokens, prefill, then the last 16 teacher-forced): prefill 117 tok/s (136 s for 15,984 tokens), 16/16 next tokens copy the repeated text at position 16,000 (needs the full layers beyond the 1,024 window), decode 117 ms at pos 16,000 (95 ms near 0).
 - `tools/install_arc.sh` now sets KINDI_CTX=16384 for the 140T + Inkling; the live service unit was changed to match.
+
+## Context 32,768 (2026-12-14)
+- Cline's system prompt + tools alone are 18.7K tokens (its error: "18684 tokens" vs 16384), so 16K cannot serve it. 32768 loads at 18.16 GB (`KINDI_ARC_MEM_MB=19500`), prefill of 30,984 tokens 279 s (111 tok/s), copy check at position 31,000 16/16, decode 128 ms there. Windows free memory with it loaded: 2.8 GiB.
+- Installer default for the 140T + Inkling: KINDI_CTX=32768, KINDI_ARC_MEM_MB=19500. The live service unit matches.
