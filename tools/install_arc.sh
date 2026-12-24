@@ -380,7 +380,14 @@ EOF
         systemctl --user enable --now "$SVC_NAME.service"
     fi
     say "started; the first start compiles the kernels and reads the model (minutes). check: curl -s 127.0.0.1:$PORT/health"
-    say "to keep it running after you log out: sudo loginctl enable-linger ${USER:-$(id -un)}"
+    # a user service stops when the user's last session ends (WSL2: when the last terminal closes) unless linger is on
+    LU=${USER:-$(id -un)}
+    if [ "$(loginctl show-user "$LU" -p Linger --value 2>/dev/null)" = yes ]; then :
+    elif loginctl enable-linger "$LU" 2>/dev/null || sudo -n loginctl enable-linger "$LU" 2>/dev/null; then
+        say "enabled linger for $LU: the service keeps running after you log out"
+    else
+        say "to keep it running after you log out: sudo loginctl enable-linger $LU"
+    fi
 fi
 if [ $SERVICE = 0 ]; then
     say "no service (--no-service); start the server with:"
