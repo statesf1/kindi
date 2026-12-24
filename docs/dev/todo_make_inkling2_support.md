@@ -172,3 +172,16 @@ size 16; the Bonsai gemv kernels already run that way), so it needs no change, o
 - Forced on with env flags (short gate, 2 cases, pf path; decode T=1): NV_DOT=1 PASS 87 ms (default 110); +PACKED_FP4 PASS 85 ms; +FUSED_QUANT PASS 88; NV_FUSED_GU PASS 96; HEAD_TILES 109, CONV_TILES 117, BTE64 114, F32_TILE 111 (all PASS, no gain). **NV_PROMPT_VECTOR=1 builds but gives HARD misses (wrong on 140T): keep off.** ATTN_XMX=1 fails to build.
 - Next: try KINDI_ARC_IK_NV_DOT=1 (+PACKED_FP4) on the perf branch; run the full gate with it before making it a default.
 - Timings, decode ms / prefill tok/s (base = port on 1.0.0, r121 = port on 1.2.1, perf = tuned): Bonsai 2B 25.0/120, 24.4/121, 24.5/121; 4B 47.9/47, 48.0/47, 48.1/47; 9B 70.5/24, 70.9/24, 70.4/24; Inkling decode 117.8, 120.2, 95.1. Bonsai is unchanged by the rebase and the tuning. iktest: base to r121 is NOISE. Five alternating runs each: q5gu median 2772 (2102-3680) vs 3007 (2630-3754) us, q8dn 1008 (999-1422) vs 1132 (1044-1584) us, nvgu 2832 vs 2832, nvdn 1944 vs 1882; the earlier 'q5gu slower, q8dn faster' compared single runs (the q8dn base reading 1843 was an outlier) and is withdrawn. Single iktest timings vary by 40% or more here; only differences above ~30% mean anything. perf is 2-4x faster than both on the gathered GEMMs (nvgu_gemmg_T64 9351 to 2066 us).
+
+## Prefill experiments on branch dflash2-draft-test (2026-12-24): chunk size, tile size, A-tile layout. No win; nothing kept.
+Baseline `moeprof --inkling --T 256 --pos 1024` (perf-branch kernels): whole 1.36 s = 188 tok/s in-model (5.3 ms/token); ik_gemmg_nv 4.9 ms x 88 (36%),
+ik_attn_pf 4.3 x 48 (17%), gemmb_q80 0.63 x 288 (15%), ik_gemv_f32 0.45 x 240 (9%). Run-to-run noise on this GPU is 10-40%.
+- Hypothesis "expert GEMM is weight-bandwidth bound at 16 tokens per expert" is WRONG: a bigger chunk (KINDI_ARC_IK_TP=512 / 1024) costs the same per token
+  (T=512: 5.9 ms/token, T=1024: 5.8; ik_gemmg_nv 4.9 -> 11.8 -> 21.3 ms, linear in tokens; ik_gemv_f32 and ik_attn_pf also linear).
+- BTE 32 -> 64 (staging loop over 32-row groups; KINDI_ARC_BTE): TP=512 5.5 ms/token, TP=1024 5.3 ms/token, ik_gemmg_nv 21.3 -> 18.5 ms at 1024 (-13%), whole chunk equal to
+  TP=256 baseline. BTE=128 spills registers: ik_gemmg_nv 89 ms (4x slower).
+- Lane-major A tile in SLM ([q4][s][lane][m], one vload8 per DPAS instead of 8 strided loads): ik_gemmg_nv 5.49 vs 5.40 ms = noise. SLM loads are not the limit.
+- Left to try (not done): ik_gemmg_nv's FP4 -> bf16 decode (fp4pair, ~16 ALU ops per pair, redone per tile; at n ~ 16 pairs only 8 DPAS per K64 block hide it: try a
+  16-entry bf16 LUT in SLM or a per-lane select table, or decode once per work-group and share through SLM across the BTE/8 DPAS); a DPAS ik_attn_pf (17%);
+  ik_gemv_f32 (9%, 240 calls: the router / dense f32 products run per token as matrix-vector at prompt time: a bf16 DPAS GEMM would remove most of it).
+- Env knobs from the experiments were reverted (git checkout); redo from this description if needed.
