@@ -497,6 +497,7 @@ kernel void k_moe_gather(global const int* plist, int P, int XR, global const us
         }                                                                                                          \
     }
 #endif
+#endif /* NO_2D_BLOCK */
 #define MG_STORE                                                                                                   \
     if (r < R)                                                                                                     \
         for (int i = 0; i < BTE / 8; i++)                                                                          \
