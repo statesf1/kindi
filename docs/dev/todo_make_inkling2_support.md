@@ -177,3 +177,12 @@ size 16; the Bonsai gemv kernels already run that way), so it needs no change, o
 - Merge conflicts: inkling.py (upstream's XMX prompt-attention branch kept for B-series; plain ik_attn_pf keeps QB_PF), install_arc.sh (both settings kept), install.sh (upstream block). moe.cl needed the same missing `#endif /* NO_2D_BLOCK */` as the rebased pr2 branch after upstream's BTE == 64 MG_STEP.
 - Tests: iktest PASS, moetest PASS, Bonsai 2B gate 192/192 (25.2 ms, 121 tok/s prefill). Inkling gate (4096): default pf 527/528 + dec 523/528, 0 hard; NV_DOT=1 525/528 both paths, 0 hard; NV_DOT=1+PACKED_FP4=1 525/528 both, 0 hard.
 - Decode T=1 (single runs, +-15% noise): default 84 ms, NV_DOT 92, NV_DOT+PACKED_FP4 81. On the tuned branch upstream's ink_nvdecode gives no clear gain over the tuned ik_nv_pairs, so it stays off.
+
+### Decode noise check (2026-12-24): the 84 / 81 ms numbers above were noise
+- 4 rounds, configurations alternated, each a fresh process: warm-up, then 5 blocks of 30 T=1 steps. Median of the block medians per round (ms):
+  - old tuned tree (pre-merge): 92.8 91.5 92.2 91.0 (mean 91.9)
+  - merged, default: 93.5 90.7 92.5 93.0 (mean 92.4)
+  - merged, NV_DOT=1: 94.3 94.7 97.6 97.1 (mean 95.9)
+  - merged, NV_DOT=1 + PACKED_FP4=1: 93.4 91.3 89.9 91.2 (mean 91.5)
+- Block-to-block spread within a run is about 2-3 ms (2-3%); round-to-round about 1-2 ms. So: merged default = old tuned tree (the 93 vs 84 ms difference was a measurement artefact of the short `--speed` run); NV_DOT=1 alone is about 4% SLOWER (higher in all 4 rounds); NV_DOT + PACKED_FP4 is within noise of default (-0.9 ms). No gain from any upstream decode flag. Decode is ~92 ms (10.9 tok/s) at short context.
+- Method note: `inkrun --speed` is a short run; use tools like the 5x30 block loop above for differences under ~10%.
