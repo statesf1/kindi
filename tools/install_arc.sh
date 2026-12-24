@@ -172,8 +172,8 @@ elif [ -z "$ARC_CTX" ]; then ARC_CTX=${CTX_32:-}; fi
 # reports 17.6 GB, less its reserve); KINDI_ARC_MEM_MB tells it what the probe measured (tools/arc140t/memprobe.py: 17 GiB allocations work)
 IGPU_MEM_MB=""
 if [ $IGPU = 1 ] && [ "$MODEL_KEY" = inkling ]; then
-    [ -n "$CTX" ] || ARC_CTX=4096
-    IGPU_MEM_MB=${KINDI_ARC_MEM_MB:-19000}
+    [ -n "$CTX" ] || ARC_CTX=32768   # 4,096 costs 17.1 GB, 16,384 17.6, 32,768 18.2 (the 8 full-attention layers: ~32 KB per token); Cline alone sends ~18.7K tokens; tested to position 31,000
+    IGPU_MEM_MB=${KINDI_ARC_MEM_MB:-19500}
     say "Arc 140T: Inkling-2-Mini needs about 17 GB of the PC's 31 GB (shared with Windows): close other programs; context $ARC_CTX; KINDI_ARC_MEM_MB=$IGPU_MEM_MB"
 fi
 [ -z "$ARC_CTX" ] || say "context: $ARC_CTX tokens on this card (KINDI_CTX in the service$([ -n "$CTX" ] && echo ", from --ctx"))"
@@ -380,7 +380,14 @@ EOF
         systemctl --user enable --now "$SVC_NAME.service"
     fi
     say "started; the first start compiles the kernels and reads the model (minutes). check: curl -s 127.0.0.1:$PORT/health"
-    say "to keep it running after you log out: sudo loginctl enable-linger ${USER:-$(id -un)}"
+    # a user service stops when the user's last session ends (WSL2: when the last terminal closes) unless linger is on
+    LU=${USER:-$(id -un)}
+    if [ "$(loginctl show-user "$LU" -p Linger --value 2>/dev/null)" = yes ]; then :
+    elif loginctl enable-linger "$LU" 2>/dev/null || sudo -n loginctl enable-linger "$LU" 2>/dev/null; then
+        say "enabled linger for $LU: the service keeps running after you log out"
+    else
+        say "to keep it running after you log out: sudo loginctl enable-linger $LU"
+    fi
 fi
 if [ $SERVICE = 0 ]; then
     say "no service (--no-service); start the server with:"
