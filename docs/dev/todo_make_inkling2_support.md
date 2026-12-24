@@ -158,3 +158,9 @@ size 16; the Bonsai gemv kernels already run that way), so it needs no change, o
 ## Context 32,768 (2026-12-14)
 - Cline's system prompt + tools alone are 18.7K tokens (its error: "18684 tokens" vs 16384), so 16K cannot serve it. 32768 loads at 18.16 GB (`KINDI_ARC_MEM_MB=19500`), prefill of 30,984 tokens 279 s (111 tok/s), copy check at position 31,000 16/16, decode 128 ms there. Windows free memory with it loaded: 2.8 GiB.
 - Installer default for the 140T + Inkling: KINDI_CTX=32768, KINDI_ARC_MEM_MB=19500. The live service unit matches.
+
+## More Inkling testing at ctx 32,768 (2026-12-24)
+- Gate at 32768: pf 527/528 (1 near-tie), decode kernels 523/528 (5 near-ties), 0 hard misses, same as at 4096; decode 93 ms.
+- Service API (`/v1/chat/completions`): math, code, streaming OK; 10.5K-token prompt cold 73 s (144 tok/s), second turn reuses the prefix (cached_tokens 10530, prompt 0.7 s); generation 8.8-9.8 tok/s.
+- Found: the user service stops whenever the last WSL session closes (Linger=no), so it is not reachable from Windows after a tool call ends. `loginctl enable-linger fossj1` fixes it (the installer only prints the hint at tools/install_arc.sh:383).
+- Windows free memory dropped to 0.11 GiB while the model was loading (2.8 GiB once loaded earlier): other programs must be closed.
