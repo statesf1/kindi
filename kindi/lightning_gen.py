@@ -9,10 +9,12 @@ import codecs
 import os
 import re
 import time
+import uuid
 
 import numpy as np
 
 from .nanbeige_gen import CALL_OPEN, _lcp, parse_calls
+from .oai import parallel_calls
 
 IM_START = "<|im_start|>"
 THINK_OPEN, THINK_CLOSES = "<think>", ("</think>", "</thought>", "</thinking>")
@@ -25,7 +27,7 @@ MISCALL = CALL_CLOSE + "\n" + FUNC_OPEN   # a call that the model opened with </
 # a role marker in the text ("<|user|>", "<|channel|>", ...: not tokens of this model) starts a turn that the model
 # must not write: the reply ends before it
 ROLE_MARK = re.compile(r"<\|[a-z_]{2,24}\|>")
-ROLE_PART = re.compile(r"<(\|[a-z_]{0,24})?$")
+ROLE_PART = re.compile(r"(?:<|<\|[a-z_]{0,24}|<\|[a-z_]{2,24}\|)\Z")
 # NVIDIA's recommended sampling for Nemotron 3.5 Lightning (model card and generation_config.json), used when neither
 # the request nor the configuration sets a value; repeat_stop is on unless the configuration turns it off
 MODEL_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 0, "min_p": 0.0}
@@ -62,6 +64,20 @@ def calls_of(tail, tools):
     return parse_calls(normalize_calls(tail), tools)
 
 
+_CUT_NAME = re.compile(r'(?:<function=([^>\n]+)>|"name"\s*:\s*"([^"\\]+)")')
+
+
+def cut_call(tail, tools):
+    """the call a cut call tail started (<function=NAME> or {"name": "NAME"), with empty arguments; None when the tail
+    names no offered tool"""
+    names = {(t.get("function") or t).get("name") for t in tools or []}
+    m = _CUT_NAME.search(tail)
+    name = m and (m.group(1) or m.group(2)).strip()
+    if name not in names:
+        return None
+    return {"id": "call_" + uuid.uuid4().hex[:24], "type": "function", "function": {"name": name, "arguments": "{}"}}
+
+
 def close_call(tail):
     """close the tags that a cut call left open: the last <parameter=...>, then <function=...>, then <tool_call>"""
     t = tail.rstrip()
@@ -87,6 +103,7 @@ class ThinkSorter(object):
         self.tail = ""
         self.stopped = False
         self.prev = ""          # the last character sent out (for a tag at the start of the buffer)
+        self.eager = False
 
     def _first(self, tags):
         hits = [(self.buf.find(t), -len(t), t) for t in tags if self.buf.find(t) >= 0]
@@ -150,6 +167,8 @@ class ThinkSorter(object):
                 if partial:
                     self.buf = self.buf[:j]
                 keep = 0
+            elif self.eager:
+                keep = len(part) if partial else 0
             else:
                 keep = max(len(t) for t in tags) - 1
                 if partial:            # (a role marker can be longer than the tags)
@@ -247,19 +266,43 @@ class LightningBackend(object):
         """bring the engine to the end of ids, reusing what it holds; returns (greedy next token, reused tokens)"""
         eng = self.eng
         reuse = _lcp(self.cached, ids)
+        edited = getattr(self, "_edited_prefix", ())
+        chunk = getattr(self, "_edited_prefix_chunk", 0)
         if reuse == len(self.cached) and reuse < len(ids):
             start = reuse                                  # the prompt continues the engine's sequence
         elif self.snap and _lcp(self.snap, ids) == len(self.snap) and len(self.snap) < len(ids):
             eng.restore()
             start = len(self.snap)
+        elif chunk and edited and len(edited) < len(ids) and _lcp(edited, ids) == len(edited):
+            eng.restore(edited=True)
+            start = len(edited)
+            self.snap = []
         else:
             eng.reset()
             start = 0
+            self.snap = []
+            if chunk:
+                self._edited_prefix = ()
         reused = start
         # the copy of the Mamba states: at the last assistant header of this prompt
         mark = max((i for i, t in enumerate(ids) if t == self.im_start), default=-1)
         if start < mark:
-            eng.prefill(ids[start:mark], start)
+            read_body = getattr(eng, "prefill_body", eng.prefill)
+            if chunk:
+                # Keep an earlier copy at an existing prefill boundary. The
+                # normal snapshot still serves exact repeats of this prompt.
+                edit_mark = start + (mark - start - 1) // chunk * chunk
+                preferred = getattr(self, "_edited_prefix_tokens", 0)
+                # An explicit boundary can save more of a fresh prompt while
+                # leaving at least 256 tokens in the final prefill segment.
+                if start == 0 and edit_mark < preferred <= mark - 256:
+                    edit_mark = preferred
+                if edit_mark >= 2 * chunk and edit_mark > start:
+                    read_body(ids[start:edit_mark], start)
+                    eng.snapshot(edited=True)
+                    self._edited_prefix = list(ids[:edit_mark])
+                    start = edit_mark
+            read_body(ids[start:mark], start)
             eng.snapshot()
             self.snap = list(ids[:mark])
             start = mark
@@ -267,23 +310,65 @@ class LightningBackend(object):
         self.cached = list(ids)
         return greedy, reused
 
+    def _encode_prompt(self, prompt):
+        """Reuse the last encoding when prompt validation or a repeat supplies the same rendered text."""
+        saved = getattr(self, "_encoded_prompt", None)
+        hit = saved is not None and saved[0] is self.tok and saved[1] == prompt
+        ids = list(saved[2]) if hit else self.tok.encode(prompt)
+        if len(ids) >= self.eng.ctx:
+            raise OverflowError("the prompt has %d tokens; context is %d" % (len(ids), self.eng.ctx))
+        if not hit:
+            self._encoded_prompt = self.tok, prompt, tuple(ids)
+        return ids
+
+    def _logits_np(self):
+        z = self.eng.logits
+        if hasattr(z, "detach"):
+            return z.detach().float().flatten().cpu().numpy()
+        cp = getattr(self.eng, "cp", None)
+        if cp is not None and not isinstance(z, np.ndarray):
+            return cp.asnumpy(z).astype(np.float32).ravel()
+        return np.asarray(z, dtype=np.float32).ravel()
+
+    def _guard_pick(self, guard, token):
+        """token, or the best-scored token that keeps the JSON call valid (kindi/call_guard.py)"""
+        def ok(t):
+            if t in self.stop_ids:
+                return guard.complete
+            return guard.ok(self.tok.decode_bytes(t))
+        if ok(token):
+            return token
+        for w in (4.0, 8.0, 16.0, 30.0):
+            got = self.eng.candidates(w)
+            if got is None:                                   # (too many within w: the whole vocabulary below)
+                break
+            cand, sc = got
+            for i in np.argsort(-np.asarray(sc)):
+                if ok(int(cand[i])):
+                    return int(cand[i])
+        z = self._logits_np()
+        for t in np.argsort(-z):
+            if ok(int(t)):
+                return int(t)
+        return token
+
     def generate(self, K, req, cancel=None):
-        from .lightning_chat import render
+        from .lightning_chat import render, template_thinks
         from .server import THINK_CLOSE, _looping
         cfg = K.cfg
         from .oai import check
         tools, _ = check(req, can_force=False)          # #38: a forced call or a JSON schema gets a 400, not free text
         kw = req.get("chat_template_kwargs") or {}
         thinking = kw.get("enable_thinking", req.get("enable_thinking", True)) is not False
-        ids = self.tok.encode(render(self.path, req.get("messages") or [], tools=tools, enable_thinking=thinking,
-                                     **self.render_kw))
-        if len(ids) >= self.eng.ctx:
-            raise OverflowError("the prompt has %d tokens; context is %d" % (len(ids), self.eng.ctx))
-        if req.get("_kindi_check"):
-            return
+        thinking = thinking and template_thinks(self.path)       # (a template without a thinking mode: the output is the answer)
+        ids = self._encode_prompt(render(self.path, req.get("messages") or [], tools=tools, enable_thinking=thinking,
+                                         **self.render_kw))
+        if req.get("_kindi_check"):                       # check_prompt(): the ids (/tokenize counts and returns them)
+            return ids
         from .textmatch import apply as _text_match       # the cached prefix found by its text (re-tokenised replies)
-        ids = _text_match(self, ids, [self.cached, self.snap, getattr(self, "_prompt", None),
-                                      getattr(self.eng, "history", None), getattr(self.eng, "snap_tokens", None)],
+        ids = _text_match(self, ids, [getattr(self, "_live", None), self.cached, self.snap,
+                                      getattr(self, "_prompt", None), getattr(self.eng, "history", None),
+                                      getattr(self.eng, "snap_tokens", None)],
                             self.tok, log=self.log)
         g = lambda k, d: d if req.get(k) is None else req.get(k)  # noqa: E731
         from .config import DEFAULTS
@@ -314,19 +399,28 @@ class LightningBackend(object):
         generated, text, finish = [], "", "length"
         got = {"text": [], "reasoning": []}
         reuse = 0
-        # one call per reply unless the client asks for parallel calls (as llama.cpp); with parallel calls, a call
-        # that repeats an earlier one (same name and arguments) ends the reply. Without this the model can write
-        # the same call 20 times (3,000+ tokens) before it stops.
-        parallel = bool(req.get("parallel_tool_calls", False))
+        # several calls per reply unless the client sets parallel_tool_calls false (the OpenAI default is true); a
+        # call that repeats an earlier one (same name and arguments) ends the reply. Without this the model can
+        # write the same call 20 times (3,000+ tokens) before it stops.
+        parallel = parallel_calls(req)
         closes = 0
         # the request's sampling, for a backend whose _read drafts sampled tokens itself (Flash-Next)
         self._rng = rng
         self._samp = {"temperature": temperature, "top_p": top_p, "top_k": top_k, "min_p": min_p, "rp": rp,
                       "rlast": rlast}
+        # constrained JSON calls (KINDI_CONSTRAIN_CALLS=1): from <tool_call> to </tool_call> every token keeps the call
+        # valid JSON with an offered tool's name (kindi/call_guard.py)
+        from . import call_guard
+        guard, guard_from, fixes = None, 0, 0
+        guard_on = bool(tools) and call_guard.enabled()
+        names = [(t.get("function") or t).get("name") for t in tools or []]
         try:
             greedy, reuse = self._read(ids)
             K.busy.update(read=len(ids), cached=reuse, phase="generating")
             prompt_done = time.time()
+            stream_repeat_first = (reuse == len(ids) and not stop and
+                                   os.environ.get("KINDI_LT_REPEAT_FIRST_STREAM", "1") == "1")
+            sorter.eager = stream_repeat_first
             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             queue = []
             for n in range(max_new):
@@ -335,6 +429,23 @@ class LightningBackend(object):
                     break
                 pen = (rp, set((ids + generated)[-rlast:] if rlast > 0 else ids + generated)) if rp > 1.0 else None
                 token = queue.pop(0) if queue else self._pick(greedy, temperature, top_p, top_k, rng, min_p, pen)
+                if guard_on and guard is None and sorter.mode != "think":
+                    at = text.rfind(CALL_OPEN)
+                    if at >= guard_from:
+                        body = text[at + len(CALL_OPEN):]
+                        guard_from = at + 1
+                        if not body.strip() or body.lstrip().startswith("{"):
+                            g = call_guard.JsonCallGuard(names)
+                            guard = g if g.feed(body.encode("utf-8")) else None
+                if guard is not None:
+                    t2 = self._guard_pick(guard, token)
+                    if t2 != token:
+                        fixes += 1
+                        token = t2
+                    if token not in self.stop_ids:
+                        guard.feed(self.tok.decode_bytes(token))
+                        if guard.closed == len(call_guard.CLOSE):
+                            guard = None
                 if token in self.stop_ids:
                     if os.environ.get("KINDI_LOG_RAW"):
                         self.log(self.name + ": stop token %d %r" % (token, self.tok.decode_bytes(token)))
@@ -345,7 +456,9 @@ class LightningBackend(object):
                 loop = repeat_stop and len(generated) % 16 == 0 and _looping(generated)
                 if loop and sorter.mode != "think":
                     self.log(self.name + ": the reply repeats a block of tokens; stopped (repeat_stop)")
-                    finish = "stop"
+                    # inside a call the loop is a cut call, as at the token limit (finish "length"): its raw text is not
+                    # returned as the answer, so the agent goes on instead of ending its session on a broken call
+                    finish = "length" if (tools and sorter.tail) else "stop"
                     break
                 if sorter.mode == "think" and not forced and (loop or (budget and len(generated) >= budget)):
                     forced = True             # thinking budget spent: close the thinking, then let the model answer
@@ -353,19 +466,36 @@ class LightningBackend(object):
                              % (budget or len(generated)))
                     queue = self.tok.encode(THINK_CLOSE)
                 full = self.eng.pos >= self.eng.ctx        # the context is full: this token is the last
-                if n + 1 < max_new and not full:
-                    greedy = self.eng.step(token)
+                advance = n + 1 < max_new and not full
+                defer_step = advance and n == 0 and stream_repeat_first
+                fin = None
+                if advance and not defer_step:
+                    # an engine with step_begin: the card computes the next token while this one's text is handled
+                    sb = getattr(self.eng, "step_begin", None)
+                    fin = sb(token) if sb is not None else None
+                    if fin is None:
+                        greedy = self.eng.step(token)
                     self.cached.append(token)
                 piece = decoder.decode(self.tok.decode_bytes(token))
                 if self.translate is not None:
                     piece = self.translate(token, piece)
                 text += piece
-                if next((x for x in stop if x and x in text), None):
+                stopped = any(x and x in text for x in stop)
+                try:
+                    if not stopped:
+                        for kind, part in sorter.feed(piece):
+                            got[kind].append(part)
+                            yield kind, part
+                finally:
+                    if fin is not None:
+                        greedy = fin()
+                if defer_step:
+                    # On an exact repeat the first token is ready before the decoder loads its saved state.
+                    greedy = self.eng.step(token)
+                    self.cached.append(token)
+                if stopped:
                     finish = "stop"
                     break
-                for kind, part in sorter.feed(piece):
-                    got[kind].append(part)
-                    yield kind, part
                 if sorter.stopped:
                     self.log(self.name + ": the reply wrote a role marker; stopped there")
                     finish = "stop"
@@ -398,6 +528,8 @@ class LightningBackend(object):
         finally:
             K.busy["active"] = False
         elapsed = max(0.001, time.time() - prompt_done)
+        if fixes:
+            self.log(self.name + ": constrained call: %d token%s replaced to keep the call valid JSON" % (fixes, "s" * (fixes > 1)))
         calls = calls_of(sorter.tail, tools) if (tools and sorter.tail) else []
         if tools and not calls and sorter.tail and finish in ("stop", "length"):
             # the reply ended inside a call (a stop token before </tool_call>): close the open tags and parse again.
@@ -432,7 +564,15 @@ class LightningBackend(object):
             if ans:
                 got["text"], got["reasoning"] = [ans], []
                 yield "text", ans
-        if calls:
+        cut = None
+        if tools and not calls and finish == "length" and sorter.tail:
+            cut = cut_call(sorter.tail, tools)
+        if cut:
+            # a call cut by the token limit (or by repeat_stop): its name with no arguments and finish "length", as
+            # llama.cpp returns it. The agent then sees that the call was cut and writes it again; with no call at all
+            # the client takes the reply as the end of the session (kbench 12-12: lcs, minwindow)
+            calls = [cut]
+        elif calls:
             finish = "tool_calls"
         K.stats["prompt_tokens"] += len(ids)
         K.stats["cached_tokens"] += reuse

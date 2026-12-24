@@ -29,17 +29,17 @@ Download the script, compare its sha256 with the value below, read it, and then 
 
 ```bash
 curl -fsSLO https://amirhusain.com/kindi/install.sh
-echo "eac15111bf573fdfb4a6158c5e5cb473087f9378f70856a4db200705dbea2e1d  install.sh" | sha256sum -c -
+echo "99803b80b72d6b23aeead4fcdf73f6db5983de84ee467776166fbacb79eb8504  install.sh" | sha256sum -c -
 bash install.sh --dry-run
 bash install.sh
 ```
 
 | File | sha256 |
 |---|---|
-| `install.sh` (Kindi 1.0.0) | `eac15111bf573fdfb4a6158c5e5cb473087f9378f70856a4db200705dbea2e1d` |
+| `install.sh` (Kindi 1.2.1) | `99803b80b72d6b23aeead4fcdf73f6db5983de84ee467776166fbacb79eb8504` |
 
 If `sha256sum -c` does not print `install.sh: OK`, do not run the script. The same script is in the repository root
-and in the 0.6.0 release.
+and in the source archive of the release.
 
 ## What it does
 
@@ -48,7 +48,7 @@ and in the 0.6.0 release.
 | 1. Check the machine | Linux x86-64, RAM, free disk, each NVIDIA GPU with its compute capability, and each AMD RDNA2, RDNA3 or RDNA 3.5 GPU. No GPU: the CPU engine. | no |
 | 2. Docker and GPU access | Finds Docker, and the NVIDIA Container Toolkit or the AMD devices `/dev/kfd` and `/dev/dri`. If something is missing, it asks before it installs it (apt). Without the toolkit, it gives the container the NVIDIA devices and the driver libraries directly. | only to install |
 | 3. Select the setup | Shows each setup for this computer, the recommended one first, and asks which one (below). | no |
-| 4. Build the image | Builds `kindi:0.9.0` (CUDA 10.2), `kindi-rocm:0.9.0` (ROCm 6.3, RDNA3) or `kindi-rocm7:0.9.0` (ROCm 7, RDNA2 and RDNA 3.5) from the release source, and checks that the Kindi modules load. A re-run with the same source does not build again. | no |
+| 4. Build the image | Builds `kindi:1.2.1` (CUDA 10.2), `kindi-rocm:1.2.1` (ROCm 6.3, RDNA3) or `kindi-rocm7:1.2.1` (ROCm 7, RDNA2 and RDNA 3.5) from the release source, and checks that the Kindi modules load. A re-run with the same source does not build again. | no |
 | 5. Download the models | Downloads each GGUF from Hugging Face. The sha256 must match the value in the script (table below). | no |
 | 6. Convert and verify | `kindi convert`, then `kindi verify` one time for each model on each kind of card. | no |
 | 7. Start the servers | One Docker container for each server, with `--restart unless-stopped`, on `127.0.0.1`. It waits until each `/health` answers. | no |
@@ -88,7 +88,10 @@ To select without questions, add `--auto`: the installer takes the recommended s
 
 `kindi cards` lists every card: its name, compute capability, memory and free memory, PCIe link, memory bandwidth,
 driver, and whether Kindi can use it (or why not). `kindi plan` proposes where each model runs, the best first; with
-`--model 27b,2b` it places those models. A card that is too full, or that another program uses, is left out.
+`--model 27b,2b` it places those models. A card that is too full, or whose memory another program mostly holds
+(more than half in use, or less than 1 GB free on a card over 2 GB), is left out, and `kindi plan` and the installer
+name it and say why. `kindi plan --use N` and `install.sh --gpu N` still take it. `KINDI_BUSY_SHARE` sets the share
+(default 0.5).
 
 To choose yourself, give one `--place` argument for each server, `MODEL:CARDS`:
 
@@ -191,6 +194,9 @@ The script pins these files. It does not use a file with a different sha256.
 | `--port P` | The port of the first server on 127.0.0.1 (default 8093). Later servers take the next free ports. |
 | `--lan` | Also serve your local network, so that other computers can use Kindi. Off by default. The installer makes an API key, keeps it in `~/.kindi/api-key` (only you can read it), and every client must send it as `Authorization: Bearer <key>`. A later `--lan` run keeps the same key. Run the installer again without `--lan` to go back to this computer only. |
 | `--api-key K` | The API key that clients must send. With `--lan`, `--api-key none` turns the key off (not recommended). Without `--lan`, it sets a key for local clients. |
+| `--no-dspark` | Inkling 2 Mini on NVIDIA cards: does not download the DSpark draft head (384 MiB). Without it, Inkling drafts from the suffix index alone. |
+| `--dflash` | Inkling 2 Mini: also downloads inco.ai's DFlash 2 draft model (990 MB, Apache-2.0) on NVIDIA cards under 24 GB. On cards with 24 GB or more it is downloaded by default. |
+| `--no-dflash` | Inkling 2 Mini: never downloads DFlash 2, and sets aside an earlier download. Kindi then drafts with DSpark. |
 
 ### Use Kindi from other computers (`--lan`)
 
@@ -265,8 +271,13 @@ request.
 
    ```powershell
    py -3.11 -m venv $HOME\kindi-venv
-   $HOME\kindi-venv\Scripts\python.exe -m pip install "numpy<2" cupy-cuda12x nvidia-cuda-nvrtc-cu12 nvidia-cuda-runtime-cu12 fastapi uvicorn
+   $HOME\kindi-venv\Scripts\python.exe -m pip install "numpy<2" cupy-cuda12x nvidia-cuda-nvrtc-cu12 nvidia-cuda-runtime-cu12 fastapi uvicorn jinja2
    ```
+
+   For Nemotron E4B add `nvidia-cublas-cu12` (the engine's prompt products use cuBLAS). Kindi puts the CUDA wheels'
+   DLL folders on the DLL search path itself. The Windows package does not include cuBLAS (771 MB): `kindi use
+   nemotron-e4b` downloads it once (553 MB, sha256 checked) into `~\.kindi\runtime`. Without internet, copy the
+   wheel named in the message and run `kindi runtime cublas --from FILE`.
 
 2. CuPy compiles Kindi's kernels with NVRTC. Point `CUDA_PATH` at the NVRTC package, or the first run stops with
    "CuPy failed to load nvrtc64_120_0.dll", and put its `bin` folder first on `PATH`, or NVRTC cannot load
@@ -292,6 +303,32 @@ request.
   memory, so the same card gets a smaller context than on Linux.
 - The CPU engine needs gcc with OpenMP and does not build on Windows: use WSL2 for it.
 - Kindi Bridge, the installer and the Docker images are Linux only.
+
+## macOS (Apple silicon, CPU engine)
+
+The CPU engine runs on Apple silicon with Bonsai 2B, 4B and 9B, and `kindi verify` passes for all three (M1 Pro, 16 GB,
+macOS 27). There is no engine for Apple GPUs. The installer and the Docker images are Linux only.
+
+1. Install the Command Line Tools (`xcode-select --install`) and libomp (`brew install libomp`). Apple clang has no
+   OpenMP of its own, so Kindi links the Homebrew one in `/opt/homebrew/opt/libomp` (`KINDI_LIBOMP` names another
+   prefix).
+2. From a clone of this repository, make a virtual environment:
+
+   ```sh
+   python3 -m venv ~/kindi-venv
+   ~/kindi-venv/bin/pip install numpy fastapi uvicorn
+   ```
+
+3. Build the pack, check it and serve:
+
+   ```sh
+   ~/kindi-venv/bin/python -m kindi convert Ternary-Bonsai-2-2B-PTQ1_0.gguf
+   KINDI_DEVICE=cpu ~/kindi-venv/bin/python -m kindi verify
+   KINDI_DEVICE=cpu ~/kindi-venv/bin/python -m kindi serve --port 8093
+   ```
+
+- The first start builds the CPU library, which takes about 10 seconds.
+- The default thread count is the number of performance cores (8 on an M1 Pro).
 
 ## Tested
 

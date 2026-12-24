@@ -35,6 +35,10 @@ def run(cfg, log=print):
     from .engine import make_engine
     pack = cfg["pack"]
     mp = os.path.join(pack, "kindi_pack.json")
+    if not os.path.exists(mp):
+        log("kindi bench: no pack at %s (kindi_pack.json is missing). Run kindi convert MODEL.gguf first, or select an "
+            "installed model with kindi use" % pack)
+        return 2
     man = __import__("json").load(open(mp)) if os.path.exists(mp) else {}
     if man.get("backend") in ("kindi_nanbeige", "kindi_kq"):
         if cp is None:
@@ -56,7 +60,9 @@ def run(cfg, log=print):
         from .vram import Monitor, visible_buses
         mon = Monitor(visible_buses(cp), cfg.get("vram_sample_s") or 0.5).start()
     cl = os.path.join(pack, "head_clusters.npz")
-    eng = make_engine(pack, ctx=cfg["ctx"], clusters=dict(np.load(cl)) if os.path.exists(cl) else None, log=log)
+    eng = make_engine(pack, ctx=cfg["ctx"], clusters=dict(np.load(cl)) if os.path.exists(cl) else None, log=log,
+                       tandem=cfg.get("tandem", "off"), cpu_layers=cfg.get("tandem_cpu_layers"),
+                       gpu=cfg.get("tandem_gpu"))
     if cp is not None:
         free, total = cp.cuda.runtime.memGetInfo()
         log("GPU memory: %.0f MiB free of %.0f with a %d-token context" % (free / 2 ** 20, total / 2 ** 20, eng.ctx))

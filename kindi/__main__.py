@@ -10,8 +10,15 @@
                                 --resume SESSION_ID continues a saved session in place)
   kindi sessions                list, triage, tag and export chat sessions as raw markdown
   kindi head exact|fast         choose the output head of a running server (next request, no restart)
+  kindi connect [AGENT]         point a coding agent (opencode, claude, codex, pi, hermes, openclaw) at the server;
+                                --dry-run shows the change, --undo AGENT puts the old settings back
   kindi info                    show the configuration, the pack and the GPU
-Global options: --config FILE, --pack DIR, --state-dir DIR, --ctx N."""
+  kindi intel-info              read-only Intel probe: CPU, display, NPU, Level Zero and OpenVINO
+Global options: --config FILE, --pack DIR, --state-dir DIR, --ctx N.
+Tandem: verify/bench/serve/chat accept --tandem cpu-first|gpu-first --tandem-cpu-layers N|LIST|gdn:N
+        and --tandem-gpu auto|plan|plain (the plan engine owner frees the offloaded layers' VRAM),
+where LIST is an explicit layer set (0,1,2,4 or 0-2,4-6) and gdn:N moves the first N gated-delta
+(non-attention) layers to the CPU, which keeps decode flat with context."""
 import argparse
 import json
 import os
@@ -179,6 +186,11 @@ def _setup_gpu_env(cfg):
     os.environ.setdefault("CUPY_CACHE_DIR", kdir)
     os.environ.setdefault("CUDA_CACHE_PATH", jdir)
     os.environ.setdefault("CUDA_CACHE_MAXSIZE", str(512 * 1024 * 1024))
+    # The tandem engine reads these before it builds the GPU owner. The config loader has already
+    # applied file < environment < CLI precedence; writing them here makes that one decision the
+    # value every backend sees, including a direct TandemEngine construction.
+    os.environ["KINDI_TANDEM_VRAM_MB"] = str(int(cfg.get("tandem_vram_mb", 0) or 0))
+    os.environ["KINDI_TANDEM_RESERVE_MB"] = str(int(cfg.get("tandem_reserve_mb", 512) or 0))
 
 
 def cmd_convert(cfg, a):
@@ -188,7 +200,7 @@ def cmd_convert(cfg, a):
     out = a.out or cfg["pack"]
     if os.path.exists(os.path.join(out, "kindi_pack.json")) and not a.force:
         raise SystemExit("kindi: %s already holds a pack (use --force to rebuild)" % out)
-    manifest = convert(a.gguf, out, log=log)
+    manifest = convert(a.gguf, out, log=log, force=a.backend)
     if manifest.get("backend") == "kindi_gemma4":
         log("Gemma 4 model ready for Kindi native CUDA inference")
     else:
@@ -253,6 +265,17 @@ def cmd_io(cfg, a):
     from . import io_probe
     mib = a.mib if a.mib is not None else io_probe.DEFAULT_MIB
     return io_probe.run(mib, a.disk_dir, a.skip, a.json)
+
+
+def cmd_intel_info(cfg, a):
+    """Read-only Intel probe; it never loads a backend or enters an engine path."""
+    from . import intel
+    report = intel.probe()
+    if getattr(a, "json", False):
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+    print(intel.render(report))
+    return 0
 
 
 def cmd_serve(cfg, a):
@@ -354,12 +377,25 @@ def cmd_use(cfg, a):
     return use(cfg, a.model, gguf=a.gguf, log=log)
 
 
+def cmd_runtime(cfg, a):
+    from . import wincublas
+    if os.name != "nt":
+        log("kindi runtime cublas is for the Windows package; here CuPy finds cuBLAS in the CUDA toolkit or its wheels")
+        return 0
+    d = wincublas.ensure(log=log, wheel=a.wheel)
+    log("cuBLAS loads%s" % (" from %s" % d if d else " (already installed)"))
+    return 0
+
+
 def cmd_cards(cfg, a):
     from . import cards
     return cards.main(["--json"] if a.json else [])
 
 
 def cmd_plan(cfg, a):
+    if a.rest and a.rest[0] == "--tiers":
+        from . import expert_tier
+        return expert_tier.main(a.rest[1:])
     if a.rest and not a.rest[0].startswith("-"):
         from . import fingerprint
         return fingerprint.main(a.rest)
@@ -421,11 +457,55 @@ def _malloc_tuning():
         pass                                               # not glibc: nothing to tune
 
 
+def _mib_arg(text):
+    try:
+        value = int(text)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("must be an integer number of MiB") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return value
+
+
+def _vram_args(s):
+    """A per-card ceiling and free-memory reserve for the dense tandem planner."""
+    s.add_argument("--vram-budget-mib", type=_mib_arg, default=None, metavar="N",
+                   help="ceiling in MiB for the tandem GPU side (0: no ceiling); the planner uses "
+                        "min(free - reserve, this budget), so a 6 GiB P106 can be capped at 6144 "
+                        "and a display card can keep a lower barrier")
+    s.add_argument("--vram-reserve-mib", type=_mib_arg, default=None, metavar="N",
+                   help="free card memory the tandem planner leaves for the display/driver "
+                        "(default: 512; KINDI_TANDEM_RESERVE_MB)")
+
+
+def _tandem_args(s):
+    """The dense CPU+GPU split flags, available on the commands that build an engine."""
+    s.add_argument("--tandem", choices=("off", "cpu-first", "gpu-first"), default=None,
+                   help="split the Bonsai layers between the CPU and one GPU (default: off)")
+    s.add_argument("--tandem-cpu-layers", default=None,
+                   help="layers the CPU owns in a tandem split: a count (cpu-first prefix / "
+                        "gpu-first suffix), an explicit list such as 0,1,2,4,5,6 / 0-2,4-6, "
+                        "gdn:N (the first N non-attention layers) or auto[:MiB] (the smallest "
+                        "set that makes the context fit, or refuse when no split is needed) "
+                        "(default: a quarter of the model)")
+    s.add_argument("--tandem-gpu", choices=("auto", "plan", "plain"), default=None,
+                   help="engine that owns the GPU side of a tandem split: auto (the plan engine, "
+                        "which loads only the GPU-owned layers and uses q8_0 K/V), plan or plain "
+                        "(also q8_0 K/V; the only owner for a two-card split)")
+    _vram_args(s)
+
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else list(argv)
     if args and args[0] == "kv":                    # saved sessions of a running server (kindi/kvsave.py)
         from . import kvsave
         return kvsave.cli(args[1:])
+    if args and args[0] == "vulkan":                 # the Vulkan engine (experimental), its own options
+        if args[1:2] == ["pack"]:
+            from .vk import backend as vk_backend
+            return vk_backend.pack(args[2:])
+        from .vk import bonsairun as vk_run          # kindi vulkan MODEL.gguf --ref FILE: the token gate and speed
+        return vk_run.main(args[1:])
     if args and args[0] == "arc":                    # the Intel Arc engine (preview), its own options
         if args[1:2] == ["pack"]:
             from .arc import backend as arc_backend
@@ -435,8 +515,18 @@ def main(argv=None):
             return mtpget.main(args[2:])
         from .arc import run as arc_run
         return arc_run.main(args[1:])
+    if args and args[0] == "connect":               # point a coding agent at the server (kindi/connect.py)
+        from . import connect
+        try:
+            cfg = C.load()                           # the configured host and port, when there is a kindi.conf
+        except (SystemExit, Exception):  # noqa: BLE001 - connect also works without a usable config
+            cfg = {}
+        return connect.main(args[1:], cfg)
     if args and args[0] in ("plan", "route"):       # their own options (kindi plan --help), no config needed
         if args[0] == "plan":
+            if len(args) > 1 and args[1] == "--tiers":           # kindi plan --tiers FILE: the expert tiers (4A)
+                from . import expert_tier
+                return expert_tier.main(args[2:])
             if len(args) > 1 and not args[1].startswith("-"):     # kindi plan FILE: the model-family fingerprint
                 from . import fingerprint
                 return fingerprint.main(args[1:])
@@ -460,11 +550,15 @@ def main(argv=None):
     s.add_argument("gguf", nargs="?")
     s.add_argument("--out", help="pack directory (default: the configured pack)")
     s.add_argument("--force", action="store_true")
+    s.add_argument("--backend", help="use this engine for the file (nanbeige, dense, qwen4exp, lightning, inkling, gemma4, ternary) "
+                   "instead of the one chosen from the file")
     s = sub.add_parser("fast-head", help="build the fast-head cluster file")
     s.add_argument("--clusters", type=int, default=1024)
     s.add_argument("--iters", type=int, default=12)
-    sub.add_parser("verify", help="check against llama.cpp's reference output")
+    s = sub.add_parser("verify", help="check against llama.cpp's reference output")
+    _tandem_args(s)
     s = sub.add_parser("bench", help="measure speed")
+    _tandem_args(s)
     s.add_argument("--sample-vram", action="store_true", help="log each card's VRAM peak during the run (nvidia-smi)")
     s.add_argument("--vram-sample-s", type=float, metavar="SECONDS", help="the sampling interval (default 0.5)")
     s = sub.add_parser("io", help="measure this host's memory-tier rates: RAM copy, disk read, PCIe copies")
@@ -492,6 +586,7 @@ def main(argv=None):
     # dest, since a subparser's default would overwrite the value given before it)
     s.add_argument("--lora", action="append", dest="serve_lora", metavar="[NAME=]FILE[:SCALE]",
                    help="LoRA adapter (as kindi --lora); repeat for more adapters")
+    _tandem_args(s)
     sub.add_parser("turbo", help="list the turbo settings: speed and output change for each")
     s = sub.add_parser("chat", help="chat in the terminal")
     s.add_argument("--system", default="")
@@ -499,6 +594,7 @@ def main(argv=None):
     s.add_argument("--max-tokens", dest="max_tokens", type=int, default=1024)
     s.add_argument("--no-record", action="store_true", help="do not save this chat as a session (state_dir/sessions)")
     s.add_argument("--resume", metavar="SESSION_ID", help="continue a saved session (kindi sessions list) instead of starting a new one; new turns append back to it")
+    _tandem_args(s)
     s = sub.add_parser("sessions", help="list, triage, tag and export chat sessions (state_dir/sessions)")
     s.add_argument("action", choices=("list", "show", "export", "triage", "tag", "status", "import", "prune", "stats", "protect"))
     s.add_argument("--off", action="store_true", help="protect: clear the protection flag instead of setting it")
@@ -515,6 +611,8 @@ def main(argv=None):
     sub.add_parser("info", help="show configuration, pack and GPU")
     s = sub.add_parser("caps", help="what each card and this CPU can do, and which Kindi paths that enables")
     s.add_argument("--json", action="store_true", help="machine-readable report")
+    s = sub.add_parser("intel-info", help="read-only Intel probe: CPU, display, NPU, Level Zero and OpenVINO")
+    s.add_argument("--json", action="store_true", help="print the report as JSON")
     s = sub.add_parser("models", help="list the models and what fits this machine")
     s.add_argument("--json", action="store_true", help="one JSON list (id, what, size_gb, fits, downloaded)")
     s = sub.add_parser("cards", help="list every GPU: VRAM, free memory, PCIe link, bandwidth, supported or not")
@@ -526,12 +624,20 @@ def main(argv=None):
     s = sub.add_parser("route", help="one OpenAI endpoint in front of the plan's servers (kindi route --help)", add_help=False)
     s.add_argument("rest", nargs=argparse.REMAINDER)
     sub.add_parser("kv", help="save and restore a running server's sessions (kindi kv --help)", add_help=False)
+    sub.add_parser("connect", help="point a coding agent at the running server (kindi connect --help)", add_help=False)
     s = sub.add_parser("arc", help="Intel Arc engine (preview): kindi arc MODEL.gguf --gate / --bench (kindi arc --help)",
                        add_help=False)
+    s.add_argument("rest", nargs=argparse.REMAINDER)
+    s = sub.add_parser("vulkan", help="Vulkan engine (experimental, Ternary-Bonsai): kindi vulkan pack MODEL.gguf / "
+                       "kindi vulkan MODEL.gguf --ref FILE", add_help=False)
     s.add_argument("rest", nargs=argparse.REMAINDER)
     s = sub.add_parser("use", help="download a model, build its pack and select it")
     s.add_argument("model")
     s.add_argument("--gguf", help="use this GGUF file instead of downloading it")
+    s = sub.add_parser("runtime", help="Windows: get NVIDIA cuBLAS for Nemotron E4B (kindi use nemotron-e4b does it too)")
+    s.add_argument("part", choices=["cublas"])
+    s.add_argument("--from", dest="wheel", metavar="FILE",
+                   help="the nvidia-cublas-cu12 wheel copied from another computer (no download)")
     a, extra = p.parse_known_args(argv)
     if extra:
         # `kindi sessions export --out DIR ID`: an optional-before-positional order that argparse leaves over
@@ -556,9 +662,20 @@ def main(argv=None):
     if isinstance(ov.get("lora"), list):
         ov["lora"] = ",".join(ov["lora"])
     cfg = C.load(a.config, ov)
+    if getattr(a, "tandem", None) is not None:
+        cfg["tandem"] = a.tandem
+    if getattr(a, "tandem_cpu_layers", None) is not None:
+        cfg["tandem_cpu_layers"] = a.tandem_cpu_layers
+    if getattr(a, "tandem_gpu", None) is not None:
+        cfg["tandem_gpu"] = a.tandem_gpu
+    if getattr(a, "vram_budget_mib", None) is not None:
+        cfg["tandem_vram_mb"] = int(a.vram_budget_mib)
+    if getattr(a, "vram_reserve_mib", None) is not None:
+        cfg["tandem_reserve_mb"] = int(a.vram_reserve_mib)
     return {"convert": cmd_convert, "fast-head": cmd_fast_head, "verify": cmd_verify, "bench": cmd_bench,
-            "io": cmd_io, "sessions": cmd_sessions, "caps": cmd_caps, "serve": cmd_serve, "chat": cmd_chat, "head": cmd_head, "info": cmd_info,
-            "models": cmd_models, "use": cmd_use, "cards": cmd_cards, "plan": cmd_plan, "route": cmd_route,
+            "io": cmd_io, "sessions": cmd_sessions, "caps": cmd_caps, "serve": cmd_serve, "chat": cmd_chat,
+            "head": cmd_head, "info": cmd_info, "intel-info": cmd_intel_info, "models": cmd_models,
+            "use": cmd_use, "runtime": cmd_runtime, "cards": cmd_cards, "plan": cmd_plan, "route": cmd_route,
             "turbo": cmd_turbo}[a.cmd](cfg, a)
 
 

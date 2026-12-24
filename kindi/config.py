@@ -27,6 +27,8 @@ DEFAULTS = {
     "lora": "",                         # LoRA adapter: a PEFT folder / file, or the hash of one converted into the pack
     "head": "exact",                    # exact | fast (shortlist head, ~15% faster, approximate)
     "fast_clusters": "256",             # clusters scored by the fast head
+    "tandem_vram_mb": "0",              # tandem GPU ceiling in MiB (0: no ceiling)
+    "tandem_reserve_mb": "512",         # free card memory the tandem planner leaves for the display/driver
     # prompt cache
     "checkpoint_every": "256",          # recurrent-state checkpoint spacing (tokens)
     "prefix_max": "8",                  # saved prompt openings kept on disk
@@ -40,6 +42,8 @@ DEFAULTS = {
     "repeat_stop": "0",                 # 1: stop a reply caught in a repeating loop (close it while thinking)
     "lookup": "5",                      # Nanbeige: prompt-lookup drafting, up to this many tokens per check (0: off)
     "mtp_head": "",                     # Nanbeige: an MTP head file, a second draft source (empty: none)
+    "draft_model": "",                  # dense Llama-family files: a smaller GGUF of the same vocabulary for lossless speculative decoding (empty: off)
+    "draft_k": "4",                     # dense speculative decoding: drafted tokens per round
     "kv_cache": "auto",                 # Nanbeige: the K/V cache, auto, f16 or q8_0 (auto: f16 when it fits, else q8_0)
     "turbo": "0",                       # 1: the faster settings with slightly different output (kindi turbo lists them)
     "reasoning_effort": "",             # 27B template: xhigh | medium | low (empty: the template default, xhigh)
@@ -53,7 +57,7 @@ DEFAULTS = {
     "repeat_last_n": "64",              # the tokens that repeat_penalty looks at (-1: the whole context)
 }
 
-INT_KEYS = {"queue_max", "max_body_mb", "rate_limit_per_min", "repeat_stop", "lookup", "port", "ctx", "slots", "fast_clusters", "checkpoint_every", "checkpoint_budget_mb", "prefix_max", "prefix_min", "park_max",
+INT_KEYS = {"queue_max", "max_body_mb", "rate_limit_per_min", "repeat_stop", "lookup", "draft_k", "port", "ctx", "slots", "tandem_vram_mb", "tandem_reserve_mb", "fast_clusters", "checkpoint_every", "checkpoint_budget_mb", "prefix_max", "prefix_min", "park_max",
             "turn_save", "turn_keep", "turn_disk_mb", "turn_min",
             "max_tokens", "top_k", "repeat_last_n"}
 FLOAT_KEYS = {"temperature", "top_p", "min_p", "repeat_penalty"}
@@ -95,6 +99,14 @@ def _sm_major():
         return major.value
     except (OSError, AttributeError):
         return 0
+
+
+def _bonsai_release(man):
+    """The catalog id of a Ternary-Bonsai-2 release pack ("bonsai-27b"), found by its source sha256; else None."""
+    from .catalog_id import variant_for
+    v = variant_for(man)
+    mid = v.get("model_id") if v and v.get("family") == "bonsai-ternary" else None
+    return mid if mid and mid.startswith("bonsai-") else None
 
 
 def _bonsai25_mtp(cfg):
@@ -201,6 +213,9 @@ def load(explicit=None, overrides=None):
             cfg["model_name"] = "bonsai25-27b"
         elif m.get("backend") in ("kindi_gemma4", "kindi_lightning", "kindi_qwen4exp", "kindi_inkling2"):
             cfg["model_name"] = m.get("model_id", "gemma4")
+        elif _bonsai_release(m):
+            # a Ternary-Bonsai-2 release file, known by its sha256 whatever its file name (kindi.catalog_id)
+            cfg["model_name"] = _bonsai_release(m).replace("bonsai-", "bonsai2-", 1)
         else:
             # the GGUF's general.name, then its file name: some files name the model only "Hf"
             size = None

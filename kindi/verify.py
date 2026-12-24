@@ -7,17 +7,38 @@ import re
 import time
 
 
-def reference_for(pack):
-    """The reference file for the pack's model, with a size fallback for older Bonsai packs."""
+def find_reference(pack):
+    """(reference path or None, why): the llama.cpp reference for the pack's source file. The file is identified by
+    the sha256 kindi convert recorded (kindi.catalog_id), never by its file name: a renamed GGUF keeps its reference,
+    and a file Kindi has no reference for gets a clear message, not another model's reference."""
+    from . import catalog_id
     here = os.path.dirname(os.path.abspath(__file__))
     man = json.load(open(os.path.join(pack, "kindi_pack.json")))
+    sha = man.get("source_sha256")
+    v = catalog_id.variant_for(man)
+    if v is not None:
+        if not v.get("reference") or not os.path.exists(os.path.join(here, v["reference"])):
+            return None, "no llama.cpp reference for %s in this version of Kindi" % v.get("model_id")
+        return os.path.join(here, v["reference"]), "the llama.cpp reference for %s" % v.get("model_id")
+    if sha:
+        return None, ("no llama.cpp reference for this source file (%s, sha256 %s...): kindi verify compares against "
+                      "llama.cpp's output for a release file Kindi knows (kindi models lists them), so a re-quantized "
+                      "or edited GGUF has none" % (man.get("source_file") or "?", sha[:12]))
+    # a manifest without the source sha256 (not written by any released kindi convert): its names
     if man.get("model_id") == "bonsai25-27b" or man.get("model") == "Ternary-Bonsai-2.5-27B":
         p = os.path.join(here, "reference-bonsai25-27b.json")
-        return p if os.path.exists(p) else None
+        return (p if os.path.exists(p) else None), "no llama.cpp reference for bonsai25-27b in this version of Kindi"
     m = re.search(r"-(\d+)B[-_.]", man.get("source_file", "") + ".") or re.search(r"(\d+)B", man.get("model", ""))
-    size = (m.group(1) + "b") if m else "2b"
+    if not m:
+        return None, "no llama.cpp reference: the pack records neither its source file's sha256 nor a model size"
+    size = m.group(1) + "b"
     p = os.path.join(here, "reference.json" if size == "2b" else "reference-%s.json" % size)
-    return p if os.path.exists(p) else None
+    return (p if os.path.exists(p) else None), "no llama.cpp reference for a %s model in this version of Kindi" % size
+
+
+def reference_for(pack):
+    """The reference file for the pack's model (find_reference), or None."""
+    return find_reference(pack)[0]
 
 
 GEMMA4_MIN_PREFIX = 12      # Gemma 4: every prompt must agree with llama.cpp on at least this many first tokens
@@ -96,8 +117,10 @@ def near_tie(ref_gap, kindi_gap, limit, inclusive=False, witness=None, kindi_tok
 
 
 def witness_rows(reference_path):
-    """{(prompt, pos): entry} of the exact fp32 reference's margins stored beside a gate reference
-    (REFERENCE.fp32-witness.json, e.g. kindi/reference-ornith-1.5-35b-a3b.fp32-witness.json); {} when there is none"""
+    """{(row, pos): entry} of the exact fp32 reference's margins stored beside a gate reference
+    (REFERENCE.fp32-witness.json, e.g. kindi/reference-ornith-1.5-35b-a3b.fp32-witness.json); {} when there is none.
+    An entry's "prompt" is the row's index in the reference file (0-based), not its text: the gates look positions
+    up as (row index, generated position)"""
     import json
     base = reference_path[:-len(".jsonl")] if reference_path.endswith(".jsonl") else os.path.splitext(reference_path)[0]
     p = base + ".fp32-witness.json"
@@ -161,9 +184,12 @@ def run(cfg, log=print):
     if man.get("backend") == "kindi_lightning":
         from .lightning_cli import verify
         return verify(cfg, man, log=log)
-    rp = reference_for(pack)
+    if man.get("backend") == "kindi_inkling2":       # Inkling 2 Mini on CUDA (1.2; before: index.json not found)
+        from .inkling2_cli import verify
+        return verify(cfg, man, log=log)
+    rp, why = find_reference(pack)
     if rp is None:
-        log("no llama.cpp reference for this model in this version of Kindi")
+        log(why)
         return 2
     ref = json.load(open(rp))
     if ref.get("source_sha256") and ref["source_sha256"] != man.get("source_sha256"):
@@ -179,7 +205,8 @@ def run(cfg, log=print):
                                                                           "kindi convert --force adds it)"))
     cl = os.path.join(pack, "head_clusters.npz")
     need = max(len(r["ids"]) + len(r["expected"]) for r in ref["prompts"])   # the long-prompt row (1.0) needs > 1024
-    eng = make_engine(pack, ctx=max(1024, -(-need // 256) * 256), clusters=dict(np.load(cl)) if os.path.exists(cl) else None, log=log)
+    eng = make_engine(pack, ctx=max(1024, -(-need // 256) * 256), clusters=dict(np.load(cl)) if os.path.exists(cl) else None, log=log,
+                      tandem=cfg.get("tandem", "off"), cpu_layers=cfg.get("tandem_cpu_layers"), gpu=cfg.get("tandem_gpu"))
     ok_all, tok, dt, ties = True, 0, 0.0, 0
     for i, r in enumerate(ref["prompts"]):
         sync = (lambda: cp.cuda.Device().synchronize()) if cp is not None and hasattr(eng, "k") else (lambda: None)

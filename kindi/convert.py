@@ -17,6 +17,7 @@ import time
 import numpy as np
 
 from . import __version__
+from .catalog_id import catalog_id
 from .gguf import GGUF
 
 PTQ1_0, F32, BF16 = 143, 0, 30
@@ -63,7 +64,18 @@ def selftest():
     assert np.array_equal(back, tr), "trit/byte round trip failed"
 
 
+_SHA = {}
+
+
 def sha256(path, bufsize=1 << 22):
+    st = os.stat(path)
+    key = (os.path.abspath(path), st.st_size, st.st_mtime_ns)
+    if key not in _SHA:
+        _SHA[key] = _sha256(path, bufsize)
+    return _SHA[key]
+
+
+def _sha256(path, bufsize=1 << 22):
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while True:
@@ -74,13 +86,143 @@ def sha256(path, bufsize=1 << 22):
     return h.hexdigest()
 
 
-def convert(gguf_path, out_dir, log=print):
+BACKENDS = ("gemma4", "inkling", "qwen4exp", "lightning", "nanbeige", "ternary", "dense")
+
+
+# Measured on an RTX 3080 (10 GB), greedy, same file and context: (read tokens/s at 2048, write tokens/s). Where a specialized
+# engine and the dense-family engine can both load a file, the faster one is the route (choose_backend asks FASTEST).
+MEASURED = {
+    "llama-8b-q4_k_m": {"nanbeige": (4088, 131.2), "dense": (2576, 108.7)},      # Llama 3.1 8B Instruct Q4_K_M
+}
+FASTEST = {name: max(engines, key=lambda e: engines[e][0] * engines[e][1]) for name, engines in MEASURED.items()}
+
+
+def both_accept(g):
+    """a file that the K / I-quant engine and the dense engine can each load and serve (a llama-architecture K-quant file
+    with its own output head)"""
+    from . import dense_cli, nanbeige_cli
+    return nanbeige_cli.is_llama_iq(g) and dense_cli.is_dense(g)
+
+
+_CARDS = []
+
+
+def _cards():
+    """[(compute capability, total bytes)] of the CUDA cards this process sees, in CUDA order (CUDA_VISIBLE_DEVICES
+    applies); [] without a driver or a card. Asked through the driver library itself, so it needs neither CuPy nor
+    PyTorch."""
+    import ctypes
+    try:
+        cu = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+    except OSError:
+        return []
+    try:
+        if cu.cuInit(0) != 0:
+            return []
+        n = ctypes.c_int()
+        if cu.cuDeviceGetCount(ctypes.byref(n)) != 0:
+            return []
+        out = []
+        for i in range(n.value):
+            d, a, b, mem = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_size_t()
+            if cu.cuDeviceGet(ctypes.byref(d), i) != 0:
+                continue
+            cu.cuDeviceGetAttribute(ctypes.byref(a), 75, d)    # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR
+            cu.cuDeviceGetAttribute(ctypes.byref(b), 76, d)    # ... _MINOR
+            cu.cuDeviceTotalMem_v2(ctypes.byref(mem), d)
+            out.append((a.value * 10 + b.value, mem.value))
+        return out
+    except (AttributeError, OSError):
+        return []
+
+
+def _seen():
+    if not _CARDS:
+        _CARDS.append(_cards())
+    return _CARDS[0]
+
+
+def dense_runs_here():
+    """False where the dense-family engine cannot run: a card before Maxwell (Kepler, sm_3x) among the visible cards.
+    PyTorch and the dense kernels start at sm_50. No card, or no driver, answers True: the CPU and the file decide.
+    Asked once per process."""
+    return all(cc >= 50 for cc, _ in _seen())
+
+
+DENSE_ROOM = 4 << 30            # the dense engine's K/V cache, prompt buffers and workspace next to the weights
+
+
+def dense_fits(g):
+    """the dense engine runs on one card (the first visible one): False when the file's weights and DENSE_ROOM do not fit
+    in it (a 14B Q4_K_M, about 9 GB, on a 10 GB card); the K-quant engine splits the layers over the cards instead.
+    No card answers True."""
+    cards = _seen()
+    if not cards:
+        return True
+    end = max((off + _nbytes(ne, ty) for _, ne, ty, off in g.tensors), default=0)
+    return end + DENSE_ROOM <= cards[0][1]
+
+
+KQ_BLOCK = {12: 144, 13: 176, 14: 210, 18: 98, 21: 110, 22: 82}   # file bytes per 256 weights (nanbeige.BLOCK)
+
+
+def _nbytes(ne, ty):
+    n = 1
+    for x in ne:
+        n *= int(x)
+    return 4 * n if ty == 0 else n // 256 * KQ_BLOCK.get(ty, 0)
+
+
+def choose_backend(g, gguf_path=None, force=None):
+    """The engine that runs this GGUF. In this order: (1) a catalog model, found by the sha256 of its file, goes to its
+    engine whatever its metadata says; (2) the specialized engines by architecture (Gemma 4, Inkling, the Qwen
+    Flash-Next family, Nemotron-H Lightning, the llama K / I-quant engines of Nanbeige, MiniCPM5 and LFM3, the ternary
+    Bonsai files); (3) the dense-family engine, only for a file no specialized engine accepts, except a qwen2 K-quant
+    file (Qwen2.5, DeepSeek-R1-Distill-Qwen) on a card the dense engine cannot run on (Kepler) or too large for its one
+    card: the K-quant engine. force: a name from
+    BACKENDS (kindi convert --backend). A file that no engine takes raises SystemExit."""
+    from . import dense_cli, inkling2_cli, lightning_cli, nanbeige_cli, qwen4exp_cli
+    if force:
+        if force not in BACKENDS:
+            raise SystemExit("kindi convert: --backend is one of %s" % ", ".join(BACKENDS))
+        return force
+    if gguf_path and os.path.isfile(gguf_path):
+        from .catalog import engine_for_sha
+        hit = engine_for_sha(sha256(gguf_path))
+        if hit:
+            return hit[1]
+    arch = g.kv.get("general.architecture")
+    if arch == "gemma4":
+        return "gemma4"
+    if inkling2_cli.is_inkling(g):
+        return "inkling"
+    if qwen4exp_cli.is_qwen4exp(g):
+        return "qwen4exp"
+    if lightning_cli.is_lightning(g):
+        return "lightning"
+    if nanbeige_cli.is_llama_iq(g):
+        if dense_cli.is_dense(g) and FASTEST["llama-8b-q4_k_m"] == "dense":
+            return "dense"
+        return "nanbeige"        # (measured faster where both load the file: Llama 3 and Mistral K-quants)
+    if arch == "qwen35":
+        return "ternary"
+    if nanbeige_cli.is_qwen2_kq(g) and not (dense_runs_here() and dense_fits(g)):
+        # Qwen2.5 / R1-Distill-Qwen K-quants on Kepler, or too large for the dense engine's one card (14B on 10-12 GB):
+        # the K-quant engine (layers split over the cards; on Kepler CuPy, fp32-exact)
+        return "nanbeige"
+    if dense_cli.is_dense(g):
+        return "dense"
+    raise SystemExit("kindi convert: expected a qwen35, Gemma 4, llama (K / I-quant), nemotron_h_moe or dense-family "
+                     "(Llama, Mistral, Qwen2, Qwen3, Gemma 2/3, Phi-3) GGUF")
+
+
+def convert(gguf_path, out_dir, log=print, force=None):
     t0 = time.time()
     selftest()
     g = GGUF(gguf_path)
     from .fingerprint import check_convert
     check_convert(gguf_path, log=log)         # the family and the kernel check: a missing kernel stops here
-    if g.kv.get("general.architecture") == "gemma4":
+    if choose_backend(g, gguf_path, force) == "gemma4":
         from .gemma4 import inspect_model
         info = inspect_model(gguf_path)
         os.makedirs(out_dir, exist_ok=True)
@@ -97,17 +239,20 @@ def convert(gguf_path, out_dir, log=print):
         log("recognized Gemma 4 GGUF: %d tensors, %s quantization; Kindi native CUDA decoder" %
             (info["tensor_count"], info["tensor_types"]))
         return manifest
-    from . import inkling2_cli, lightning_cli, nanbeige_cli, qwen4exp_cli
-    if inkling2_cli.is_inkling(g):            # Inkling 2 Mini: the weights stay in the GGUF file
+    from . import dense_cli, inkling2_cli, lightning_cli, nanbeige_cli, qwen4exp_cli
+    which = choose_backend(g, gguf_path, force)
+    if which == "inkling":                    # Inkling 2 Mini: the weights stay in the GGUF file
         return inkling2_cli.convert(g, gguf_path, out_dir, __version__, PACK_FORMAT, sha256, log=log)
-    if qwen4exp_cli.is_qwen4exp(g):           # Qwen3.8-Flash-Next: the weights stay in the GGUF shards
+    if which == "qwen4exp":                   # Qwen3.8-Flash-Next: the weights stay in the GGUF shards
         return qwen4exp_cli.convert(g, gguf_path, out_dir, __version__, PACK_FORMAT, log=log)
-    if lightning_cli.is_lightning(g):
+    if which == "lightning":
         return lightning_cli.convert(g, gguf_path, out_dir, __version__, PACK_FORMAT, sha256, log=log)
-    if nanbeige_cli.is_llama_iq(g):
+    if which == "nanbeige":
         return nanbeige_cli.convert(g, gguf_path, out_dir, __version__, PACK_FORMAT, sha256, log=log)
-    if g.kv.get("general.architecture") != "qwen35":
-        raise SystemExit("kindi convert: expected a qwen35, Gemma 4, llama (K / I-quant) or nemotron_h_moe GGUF")
+    if which == "dense":                      # Llama, Mistral, Qwen2, Qwen3, Gemma 2/3, Phi-3: the weights stay in the GGUF file
+        return dense_cli.convert(g, gguf_path, out_dir, __version__, PACK_FORMAT, sha256, log=log)
+    if which != "ternary":
+        raise SystemExit("kindi convert: --backend %s does not apply to this file" % which)
     profile = (g.kv.get("qwen35.block_count"), g.kv.get("qwen35.embedding_length"),
                g.kv.get("qwen35.feed_forward_length"), g.kv.get("qwen35.attention.head_count"),
                g.kv.get("qwen35.attention.head_count_kv"), g.kv.get("qwen35.ssm.group_count"))
@@ -205,6 +350,11 @@ def convert(gguf_path, out_dir, log=print):
                 "chat_template": g.kv.get("tokenizer.chat_template", "")}
     if manifest["model"] == BONSAI25_27B_NAME:
         manifest["model_id"] = BONSAI25_27B
+    # the release file this is, by its sha256 (kindi.catalog_id): verify and the served model name use it, so a
+    # renamed GGUF still gets its own llama.cpp reference and name
+    cid = catalog_id(manifest["source_sha256"])
+    if cid:
+        manifest["catalog_id"] = cid
     # B16: each pack file's size, fast hash and sha256, checked before the pack is used (kindi.packcheck)
     from .packcheck import record
     manifest["files"] = record(out_dir, log)

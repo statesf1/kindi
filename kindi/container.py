@@ -252,8 +252,8 @@ def _opt(args, name):
 
 
 def qwen_target(args, spec, data):
-    """the command runs a qwen-family model (the PyTorch engines): a qwen GGUF (KINDI_MODEL or kindi convert) or a pack
-    with the kindi_qwen4exp backend (--pack or KINDI_PACK). Anything that cannot be read stays on the CuPy path, which
+    """the command runs a model of the PyTorch engines (qwen family, or the dense families of kindi_dense): such a GGUF
+    (KINDI_MODEL or kindi convert) or a pack with the kindi_qwen4exp / kindi_dense backend (--pack or KINDI_PACK). Anything that cannot be read stays on the CuPy path, which
     reports its own error."""
     try:
         from .gguf import GGUF
@@ -264,9 +264,15 @@ def qwen_target(args, spec, data):
         elif spec and "--pack" not in args:
             gguf = resolve(spec, data)[1]
         if gguf:
-            return os.path.isfile(gguf) and is_qwen4exp(GGUF(gguf))
+            if not os.path.isfile(gguf):
+                return False
+            g = GGUF(gguf)
+            if is_qwen4exp(g):
+                return True
+            from .convert import choose_backend        # the dense-family engine (kindi_dense) runs on PyTorch too
+            return choose_backend(g) == "dense"
         man = _manifest(_opt(args, "--pack") or os.environ.get("KINDI_PACK", "/data/pack")) or {}
-        return man.get("backend") == "kindi_qwen4exp"
+        return man.get("backend") in ("kindi_qwen4exp", "kindi_dense")
     except Exception:                             # noqa: BLE001
         return False
 
@@ -281,9 +287,16 @@ def new_path_refusal():
     if cu.cuInit(0) != 0:
         return None
     v = ctypes.c_int()
-    if cu.cuDriverGetVersion(ctypes.byref(v)) == 0 and v.value < 12000:
-        return ("the NVIDIA driver supports CUDA %d.%d; the qwen engines in this image need a driver for CUDA 12 "
-                "(525 or newer)" % (v.value // 1000, v.value % 1000 // 10))
+    # the venv's CUDA (KINDI_NEW_CUDA, set by the image): 12.4 needs a driver for CUDA 12; the 11.8 variant runs on any
+    # driver for CUDA 11 (the 470 branch reports 11.4) through CUDA's minor-version compatibility
+    major = int((os.environ.get("KINDI_NEW_CUDA") or "12.4").split(".")[0] or 12)
+    if cu.cuDriverGetVersion(ctypes.byref(v)) == 0 and v.value < major * 1000:
+        if major >= 12:
+            return ("the NVIDIA driver supports CUDA %d.%d; the qwen and dense engines in this image need a driver for "
+                    "CUDA 12 (525 or newer), or the image variant for the 470 driver (tag ...-cuda118)"
+                    % (v.value // 1000, v.value % 1000 // 10))
+        return ("the NVIDIA driver supports CUDA %d.%d; the qwen and dense engines in this image need a driver for "
+                "CUDA %d" % (v.value // 1000, v.value % 1000 // 10, major))
     n = ctypes.c_int()
     cu.cuDeviceGetCount(ctypes.byref(n))
     for i in range(n.value):
@@ -298,8 +311,9 @@ def new_path_refusal():
             return ("card %d (%s) is sm_%d; the qwen engines need Maxwell (sm_50) or newer"
                     % (i, name.value.decode(errors="replace"), sm))
         if sm >= 100:
-            return ("card %d (%s) is sm_%d; the image's PyTorch (CUDA 12.4) has no kernels for it: use "
-                    "tools/install_flashnext.sh on the host" % (i, name.value.decode(errors="replace"), sm))
+            return ("card %d (%s) is sm_%d; the image's PyTorch (CUDA %s) has no kernels for it: use "
+                    "tools/install_flashnext.sh on the host" % (i, name.value.decode(errors="replace"), sm,
+                                                              os.environ.get("KINDI_NEW_CUDA") or "12.4"))
     return None
 
 

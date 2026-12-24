@@ -17,6 +17,7 @@ Unlike the Qwen3.5 pattern (kindi/tokenizer.py), \\p{L} is letters only: a combi
 here. Text is split on the control and user-defined tokens (types 3 and 4) first."""
 import re
 
+from . import fasttok as _fasttok
 from .tokenizer import _B2U, _cat, bpe, gpt2_bytes
 
 
@@ -124,10 +125,15 @@ def _digit_split(text):
     return out
 
 
+PRE_ALIAS = {"deepseek-r1-qwen": "qwen2"}
+
+
 class BPETokenizer(object):
     def __init__(self, kv):
         self.pre = kv.get("tokenizer.ggml.pre", "")
-        if self.pre not in ("minicpm5", "lfm2"):
+        # DeepSeek-R1-Distill-Qwen ("deepseek-r1-qwen"): its tokenizer.json has Qwen2.5's split pattern
+        self.pre = PRE_ALIAS.get(self.pre, self.pre)
+        if self.pre not in ("minicpm5", "lfm2", "llama-bpe", "qwen2"):
             raise ValueError("no Kindi tokenizer for the GGUF pre-tokenizer %r" % self.pre)
         self.vocab = kv["tokenizer.ggml.tokens"]
         self.types = kv["tokenizer.ggml.token_type"]
@@ -136,7 +142,7 @@ class BPETokenizer(object):
         for r, m in enumerate(kv["tokenizer.ggml.merges"]):
             a, _, b = m.partition(" ")
             self.ranks[(a, b)] = r
-        self.ignore_merges = self.pre == "lfm2"
+        self.ignore_merges = self.pre in ("lfm2", "llama-bpe")
         self.bos = kv.get("tokenizer.ggml.bos_token_id")
         self.eos = int(kv.get("tokenizer.ggml.eos_token_id", 2))
         self.add_bos = bool(kv.get("tokenizer.ggml.add_bos_token", False))
@@ -149,7 +155,7 @@ class BPETokenizer(object):
     def pieces(self, text):
         if self.pre == "minicpm5":
             return [p for part in _digit_split(text) for p in pretoken(part, 0)]
-        return pretoken(text, 3)
+        return pretoken(text, 1 if self.pre == "qwen2" else 3)   # Qwen2/3 split digits one by one, Llama 3 in threes
 
     def _plain(self, text):
         out = []
@@ -167,6 +173,12 @@ class BPETokenizer(object):
         return out
 
     def encode(self, text, special=True, add_bos=None):
+        nat = _fasttok.native_for(self, "bpe", len(text)) if type(text) is str else None
+        if nat is not None:
+            want = self.add_bos if add_bos is None else add_bos
+            r = nat.encode(text, bool(special), int(self.bos) if want and self.bos is not None else -1)
+            if r is not None:
+                return r
         out = [int(self.bos)] if (self.add_bos if add_bos is None else add_bos) and self.bos is not None else []
         parts = self.split_re.split(text) if special else [text]
         for k, part in enumerate(parts):

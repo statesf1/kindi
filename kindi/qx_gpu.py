@@ -7,9 +7,11 @@ Arguments are device pointers (int: tensor.data_ptr()), ints and floats; the cal
 import ctypes
 import glob
 import os
+import struct
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+_F32, _I32, _I64 = struct.Struct("<f"), struct.Struct("<I"), struct.Struct("<Q")   # launch(): argument slots
 # the formats of k_fgu (gate/up) and k_fdn (down): values and bytes per weight block (qx_gpu.cu XG<TY>)
 XG_PER = {22: 256, 18: 256, 21: 256, 23: 256, 20: 32, 42: 64}
 XG_BYTES = {22: 82, 18: 98, 21: 110, 23: 136, 20: 18, 42: 18}
@@ -18,17 +20,34 @@ KERNELS = ("k_quant", "k_quant256", "k_gate_up", "k_down", "k_combine", "k_dense
            "k_combine_sel", "k_dense1", "k_dense8", "k_rms_g", "k_silu_s", "k_mix_out", "k_write", "k_dot",
            "k_swiglu", "k_router", "k_conv1", "k_gdn1", "k_gnorm", "k_dense8m", "k_combine_hot", "k_deq",
            "k_ma_seq", "k_ma_post", "k_ma_wait", "k_dense8T", "k_dense8mT", "k_dense_tc", "k_dense_tcm",
-           "k_rms_gT", "k_mix_outT", "k_writeT", "k_dotT", "k_routerT", "k_combine_selT", "k_conv1T", "k_gdn1T",
-           "k_gnormT", "k_pick", "k_deq_row", "k_fetch_plan", "k_fetch_copy", "k_fetch_reset", "k_quant_ab", "k_quant_w",
-           "k_deq16", "k_gdn4", "k_gdn_conv", "k_gdn_state", "k_gdn_norm", "k_xmm_tc", "k_xmm_wm", "k_xmm_wt", "k_q8_wt", "k_silu_mul", "k_fetch_apply",
+           "k_rms_gT", "k_mix_outT", "k_writeT", "k_dotT", "k_routerT", "k_combine_selT", "k_conv1T", "k_gdn1T", "k_gdn1T_compact",
+           "k_gnormT", "k_pick", "k_deq_row", "k_fetch_plan", "k_fetch_copy", "k_fetch_reset", "k_window_restore",
+           "k_quant_ab", "k_quant_w", "k_silu_quant_w", "k_deq_q8r", "k_deq16_q8r", "k_deq16_q8r_vec4",
+           "k_deq16", "k_gdn4", "k_gdn8", "k_gdn_conv", "k_gdn_state", "k_gdn_norm", "k_xmm_tc", "k_xmm_wm", "k_xmm_wt", "k_q8_wt", "k_silu_mul", "k_fetch_apply",
            "k_xtile_iq2s", "k_xtile_iq3xxs", "k_xtile_iq3s", "k_xtile_iq4xs", "k_xtile_iq4nl", "k_xtile_q20", "k_count",
-           "k_qsa_prep", "k_qsa_bkey", "k_qsa_sel", "k_qsa_attn", "k_qsa_comb", "k_ts", "k_dense8T2", "k_dense8mT2",
+           "k_qsa_prep", "k_qsa_bkey", "k_qsa_sel", "k_qsa_scores", "k_write_rms", "k_qsa_attn", "k_qsa_attn8", "k_qsa_attn8p2", "k_qsa_attn8p4", "k_qsa_attn8p8", "k_qsa_prep_h", "k_qsa_bkey_h", "k_qsa_attn_h", "k_qsa_attn8_h", "k_qsa_attn8p2_h", "k_qsa_attn8p4_h", "k_qsa_attn8p8_h", "k_row_gather2", "k_qsa_comb", "k_ts", "k_dense8T2", "k_dense8mT2",
            "k_dense8T2_1", "k_dense8T2_2", "k_dense8T2_3", "k_dense8mT2_1", "k_dense8mT2_2", "k_dense8mT2_3", "k_qx8",
            "k_gnorm_silu", "k_gnormT_silu", "k_attn_dense", "k_attn_dense_h",
            "k_tp_xadd", "k_xmm_mxf", "k_xmm_mxf1",
-           "k_xtile_q4k", "k_xtile_q6k", "k_xtile_q5k", "k_xtile_ink_nvfp4", "k_xtile_ink_q8",
-           "k_xtile_ink_nvfp4i", "k_xtile_q4k_d", "k_xtile_q6k_d", "k_xtile_q5k_d",
-           "k_xtile_ink_nvfp4i64", "k_dv8", "k_dv8m", "k_gus4", "k_dns4", "k_qsa_fa", "k_mask_bits", "k_xsplit", "k_gus4f", "k_dns4f", "k_gus4fl", "k_dns4fl", "k_xf_q4k", "k_xres", "k_xr_q4k", "k_xr_wt", "k_xr_wt32", "k_xr_wt16", "k_xf_wt", "k_xf_wt32", "k_xf_wt16", "k_xf_wt16s", "k_xf_wt32s", "k_hg_wt", "k_hg_wt4", "k_hgx_wt", "k_q8h_wt", "k_hgx_wts", "k_q8h_wts", "k_hgx_wts4", "k_q8h_wts4", "k_hgxx_wt", "k_q8_wt4", "k_q8i3_wt4", "k_xres8", "k_xr8_wt", "k_xr8_wt32", "k_xr8_wt16", "k_xr8_wt16s", "k_xr8_wt32s", "k_xres24", "k_xr24_wt", "k_xr24_wt32", "k_xr24_wt16", "k_xr24_wt16s", "k_xr24_wt32s")
+           "k_xtile_q4k", "k_xtile_q4k_a32", "k_xtile_q4k_a64", "k_xtile_q6k", "k_xtile_q5k", "k_xtile_ink_nvfp4", "k_xtile_ink_q8",
+           "k_xtile_q4k_a64_strip", "k_xpack_q4k_strips",
+           "k_xtile_ink_nvfp4i", "k_xtile_ink_nvfp4i_compact", "k_xtile_q4k_d", "k_xtile_q4k_d_a64",
+           "k_xtile_q6k_d", "k_xtile_q5k_d", "k_xf_q4k_sb",
+           "k_xf_q4k_n32", "k_xf_q4k_reuse_codes", "k_xf_q4k_reuse_header", "k_xf_q4k_reuse_header_sb",
+           "k_xf_q4k_reuse_header_n32", "k_xf_q4k_reuse_header_n16",
+           "k_xf_q4k_n16s2", "k_xf_q4k_n16s_hi", "k_xf_q4k_n32s", "k_xf_q4k_n32s_hi",
+           "k_xf_q4k_strips", "k_xf_split_short_tiles",
+           "k_xf_q4k_gu", "k_xf_q4k_gu64", "k_xf_q4k_gu64_pack", "k_xf_q4k_up_pack", "k_xdeq_q4k",
+           "k_xf_q4k_h16", "k_xf_q4k_h16_inline",
+           "k_xf_q4k_h16_reuse_codes", "k_xf_q4k_h16_reuse_header", "k_xf_q4k_h16_up_silu",
+           "k_xf_q4k_h16_activation_residual",
+           "k_xtile_ink_nvfp4i64", "k_dv8", "k_dv8m", "k_dv8i", "k_dv8im", "k_dv8iT", "k_dv8imT", "k_xq16", "k_dv8T", "k_dv8mT", "k_dv8Ts", "k_dv8mTs", "k_gus4", "k_dns4", "k_gus5", "k_dns5", "k_dns6", "k_qsa_fa", "k_mask_bits", "k_xsplit", "k_gus4f", "k_dns4f", "k_gus4fl", "k_dns4fl", "k_xf_q4k", "k_xres", "k_xr_q4k", "k_xr_wt", "k_xr_wt32", "k_xr_wt16", "k_xf_wt", "k_xf_wt32", "k_xf_wt16", "k_xf_wt16s", "k_xf_wt32s", "k_hg_wt", "k_hg_wt4", "k_hgx_wt", "k_q8h_wt", "k_hgx_wts", "k_q8h_wts", "k_hgx_wts4", "k_q8h_wts4", "k_hgxx_wt", "k_q8_wt4", "k_q8i3_wt4", "k_xres8", "k_xr8_wt", "k_xr8_wt32", "k_xr8_wt16", "k_xr8_wt16s", "k_xr8_wt32s", "k_xres24", "k_xr24_wt", "k_xr24_wt32", "k_xr24_wt16", "k_xr24_wt16s", "k_xr24_wt32s")
+# qx_aux.cu: kernels in a module of their own, loaded on first use (NVIDIA). k_rms_gT16 in qx_gpu.cu, never launched,
+# made one-token decode about 3% slower on a 3090 (betel12's bisect, 12-14); qx_gpu.cu keeps its decode build
+KERNELS_AUX = ("k_rms_gT16", "k_xf_f32", "k_xf_f32b", "k_xf_f32c")
+# KERNELS that qx_gpu.cu does not build for AMD (HIP): NVIDIA only (cp.async staging), never chosen on HIP. _ctx skips
+# them on HIP only; tools/hip_compile_check.py checks that the HIP code object has every other name in KERNELS.
+HIP_ABSENT = ("k_xf_q4k_n16s2", "k_xf_q4k_n16s_hi", "k_xf_q4k_n32s", "k_xf_q4k_n32s_hi")
 
 
 def _nvrtc_paths():
@@ -102,6 +121,43 @@ MXF_R = 64                      # k_xmm_mxf rows a block (qx_gpu.cu MXF_R)
 MXF_WHOLE = (8, 11, 20, 21, 42)  # Q8_0, Q3_K, IQ4_NL, IQ3_S, Q2_0: mxf_fl >= the block
 
 
+
+def kernel_cache(name, parts, build):
+    """the bytes of a compiled kernel module (cubin, PTX or AMD code object): from the disk cache when the same
+    source, options, architecture and compiler built it before, else build() and keep it there. NVRTC takes about a
+    minute for qx_gpu.cu (3090 / Threadripper 3960X, 12-12: 64 s of a fresh start's 73 s first prompt) and the module
+    was built in every new process. The cache dir: the state dir ($KINDI_STATE_DIR, default ~/.kindi/state; the
+    containers' /data/state-*, which survives a restart), sub-directory kernels/; KINDI_KERNEL_CACHE=0: off. The key:
+    the sources, the compile options (the architecture among them), the compiler's version and the platform. A file
+    whose trailing sha256 does not match is rebuilt."""
+    import hashlib
+    if os.environ.get("KINDI_KERNEL_CACHE", "1") == "0":
+        return build()
+    h = hashlib.sha256()
+    for x in parts:
+        b = x if isinstance(x, bytes) else str(x).encode()
+        h.update(len(b).to_bytes(8, "little"))
+        h.update(b)
+    d = os.path.join(os.path.expanduser(os.environ.get("KINDI_STATE_DIR") or "~/.kindi/state"), "kernels")
+    path = os.path.join(d, "%s-%s.bin" % (name, h.hexdigest()[:32]))
+    try:
+        with open(path, "rb") as f:
+            blob = f.read()
+        if len(blob) > 32 and hashlib.sha256(blob[:-32]).digest() == blob[-32:]:
+            return blob[:-32]
+    except OSError:
+        pass
+    out = build()
+    try:
+        os.makedirs(d, exist_ok=True)
+        tmp = "%s.tmp%d" % (path, os.getpid())
+        with open(tmp, "wb") as f:
+            f.write(out + hashlib.sha256(out).digest())
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return out
+
 def is_hip():
     """PyTorch's ROCm build (AMD cards): HIP and hipRTC stand in for the CUDA driver API and NVRTC (_HipDriver)"""
     try:
@@ -118,6 +174,14 @@ def tensor_cores(dev):
     return not is_hip() and torch.cuda.get_device_capability(dev)[0] >= 8
 
 
+def mxf_experts_on(dev, tcx):
+    """the card's routed experts in a prompt on the tiled float-FMA GEMM (k_xmm_mxf): an NVIDIA card before sm_80
+    that has no tensor-core experts (KINDI_QXG_MXF=0: the CUDA-core rows)"""
+    import torch
+    return (not tcx and not is_hip() and torch.cuda.get_device_capability(dev)[0] < 8
+            and os.environ.get("KINDI_QXG_MXF", "1") != "0")
+
+
 def wmma(dev):
     """RDNA3 / 3.5 / 4 WMMA (v_wmma_i32_16x16x16_iu8): k_xmm_wm, the prompt's experts as k_xmm_tc's rows. gfx11 and
     gfx120x, each with its own operand layout in qx_gpu.cu (CDNA has MFMA instead)"""
@@ -131,6 +195,19 @@ def wmma(dev):
 
 
 _WMMA = {}
+
+
+def hiprtc_opts(opts):
+    """NVRTC options as hipRTC takes them (the _HipDriver shim; tools/hip_compile_check.py uses the same list)"""
+    out = []
+    for o in opts:
+        if o == b"-default-device":                       # NVRTC only
+            continue
+        if o.startswith(b"--std="):
+            o = b"-std=" + o[len(b"--std="):]
+        out.append(o)
+    # no contraction into FMAs: the expert rows keep qx_cpu.c's bits (on NVIDIA: the explicit __f*_rn)
+    return out + [b"-ffp-contract=off"]
 
 
 def _gfx(dev):
@@ -173,6 +250,7 @@ class _HipDriver(object):
         h.hipModuleLaunchKernel.argtypes = [ctypes.c_void_p] + [ctypes.c_uint] * 7 + [ctypes.c_void_p] * 3
         h.hipMemcpyHtoDAsync.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
         h.hipHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
+        h.hipHostUnregister.argtypes = [ctypes.c_void_p]
         h.hipHostMalloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
         h.hipHostGetDevicePointer.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
 
@@ -223,6 +301,9 @@ class _HipDriver(object):
         # CU_MEMHOSTREGISTER_DEVICEMAP (2) and READ_ONLY (8): hipHostRegisterMapped and hipHostRegisterReadOnly
         return self.hip.hipHostRegister(p, nbytes, flags & 0x0a)
 
+    def cuMemHostUnregister(self, p):
+        return self.hip.hipHostUnregister(p)
+
     def cuMemcpyHtoDAsync_v2(self, dst, src, nbytes, stream):
         return self.hip.hipMemcpyHtoDAsync(dst, src, nbytes, stream)
 
@@ -238,15 +319,7 @@ class _HipDriver(object):
         return self.rtc.hiprtcCreateProgram(*a)
 
     def nvrtcCompileProgram(self, prog, n, opts):
-        out = []
-        for o in opts[:n]:
-            if o == b"-default-device":                       # NVRTC only
-                continue
-            if o.startswith(b"--std="):
-                o = b"-std=" + o[len(b"--std="):]
-            out.append(o)
-        # no contraction into FMAs: the expert rows keep qx_cpu.c's bits (on NVIDIA: the explicit __f*_rn)
-        out += [b"-ffp-contract=off"]
+        out = hiprtc_opts(opts[:n])
         return self.rtc.hiprtcCompileProgram(prog, len(out), (ctypes.c_char_p * len(out))(*out))
 
     def nvrtcGetProgramLogSize(self, prog, pn):
@@ -344,18 +417,55 @@ class Kernels(object):
         src = open(os.path.join(HERE, "qx_gpu.cu"), encoding="utf-8").read().encode()
         hdr = open(os.path.join(HERE, "nbq_grids.h"), encoding="utf-8").read().encode()
         mah = open(os.path.join(HERE, "moeaccel.cuh"), encoding="utf-8").read().encode()
-        N = self.nvrtc
-        prog = ctypes.c_void_p()
-        names = (ctypes.c_char_p * 2)(b"nbq_grids.h", b"moeaccel.cuh")
-        srcs = (ctypes.c_char_p * 2)(hdr, mah)
-        r = N.nvrtcCreateProgram(ctypes.byref(prog), src, b"qx_gpu.cu", 2, srcs, names)
-        if r:
-            raise RuntimeError("nvrtcCreateProgram failed (%d)" % r)
+        opts = self._opts(arch)
+        out = kernel_cache("qx_gpu-" + arch, [src, hdr, mah, arch, b" ".join(opts), self.nvrtc_version, is_hip()],
+                           lambda: self._nvrtc_build(arch, src, hdr, mah, opts))
+        self.ptx[arch] = out
+        return out
+
+    def _compile_aux(self, arch):
+        """the qx_aux.cu module for arch (the same options and NVRTC as qx_gpu.cu; its own cache entry)"""
+        key = ("qx_aux.cu", arch)
+        if key in self.ptx:
+            return self.ptx[key]
+        src = open(os.path.join(HERE, "qx_aux.cu"), encoding="utf-8").read().encode()
+        opts = self._opts(arch)
+        out = kernel_cache("qx_aux-" + arch, [src, arch, b" ".join(opts), self.nvrtc_version, is_hip()],
+                           lambda: self._nvrtc_build(arch, src, b"", b"", opts, b"qx_aux.cu"))
+        self.ptx[key] = out
+        return out
+
+    def _aux(self, dev, fns):
+        """load qx_aux.cu into card dev's context (the current one: _ctx ran) and add its kernels to fns"""
+        cu = self.cu
+        d, ma, mi = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        self._chk(cu.cuDeviceGet(ctypes.byref(d), dev), "cuDeviceGet")
+        cu.cuDeviceGetAttribute(ctypes.byref(ma), 75, d)
+        cu.cuDeviceGetAttribute(ctypes.byref(mi), 76, d)
+        mod = ctypes.c_void_p()
+        done = False
+        if not self.arch and os.environ.get("KINDI_QXG_CUBIN", "1") != "0":
+            try:
+                self._load(cu, mod, self._compile_aux("sm_%d%d" % (ma.value, mi.value)), ma.value)
+                done = True
+            except Exception:  # noqa: BLE001 - the PTX below
+                mod = ctypes.c_void_p()
+        if not done:
+            self._load(cu, mod, self._compile_aux(self.arch or "compute_%d%d" % (ma.value, mi.value)), ma.value)
+        for k in KERNELS_AUX:
+            f = ctypes.c_void_p()
+            self._chk(cu.cuModuleGetFunction(ctypes.byref(f), mod, k.encode()), "cuModuleGetFunction " + k)
+            fns[k] = f
+
+    def _opts(self, arch):
         opts = [("--gpu-architecture=" + arch).encode(), b"-default-device", b"--std=c++14",
                 ("-DXG_RW=%d" % self.D8RW).encode(),
                 ("-DXG_DV8Q=%d" % int(os.environ.get("KINDI_QXG_DV8Q", "1"))).encode(),
+                ("-DXG_DV8_ACC4=%d" % int(os.environ.get("KINDI_QXG_DV8_ACC4", "0") == "1")).encode(),
                 ("-DXG_XTMINB=%d" % int(os.environ.get("KINDI_QXG_XTMINB", "1"))).encode(),
                 ("-DXG_DV8MINB=%d" % int(os.environ.get("KINDI_QXG_DV8MINB", "1"))).encode(),
+                ("-DXG_DV8T_RWMAX=%d" % self.dv8T_rwmax()).encode(),
+                ("-DXG_DV8TSMINB=%d" % int(os.environ.get("KINDI_QXG_DV8TSMINB", "2"))).encode(),
                 ("-DXG_D8MINB=%d" % int(os.environ.get("KINDI_QXG_D8MINB", "3"))).encode(),
                 ("-DXG_GL=%d" % self.FS_GL).encode(),
                 ("-DXG_I2F=%d" % int(os.environ.get("KINDI_QXG_I2F", "1"))).encode(),
@@ -368,13 +478,23 @@ class Kernels(object):
         opts += [o.encode() for o in os.environ.get("KINDI_QXG_CFLAGS", "").split() if o.startswith("-D")]
         if arch.startswith("sm_") and int(arch[3:]) < 70 and os.environ.get("KINDI_QXG_DLCM", "auto") != "0":
             opts.append(b"-Xptxas=-dlcm=ca")    # the PTX path's CU_JIT_CACHE_MODE, set at compile time for a cubin
+        return opts
+
+    def _nvrtc_build(self, arch, src, hdr, mah, opts, fname=b"qx_gpu.cu"):
+        N = self.nvrtc
+        prog = ctypes.c_void_p()
+        names = (ctypes.c_char_p * 2)(b"nbq_grids.h", b"moeaccel.cuh")
+        srcs = (ctypes.c_char_p * 2)(hdr, mah)
+        r = N.nvrtcCreateProgram(ctypes.byref(prog), src, fname, 2, srcs, names)
+        if r:
+            raise RuntimeError("nvrtcCreateProgram failed (%d)" % r)
         r = N.nvrtcCompileProgram(prog, len(opts), (ctypes.c_char_p * len(opts))(*opts))
         n = ctypes.c_size_t()
         N.nvrtcGetProgramLogSize(prog, ctypes.byref(n))
         log = ctypes.create_string_buffer(n.value)
         N.nvrtcGetProgramLog(prog, log)
         if r:
-            raise RuntimeError("NVRTC: qx_gpu.cu did not compile:\n" + log.value.decode(errors="replace"))
+            raise RuntimeError("NVRTC: %s did not compile:\n" % fname.decode() + log.value.decode(errors="replace"))
         if arch.startswith("sm_"):     # a cubin: loads on any driver of the same CUDA major, unlike PTX (needs a new enough JIT)
             N.nvrtcGetCUBINSize(prog, ctypes.byref(n))
             ptx = ctypes.create_string_buffer(n.value)
@@ -385,7 +505,6 @@ class Kernels(object):
             ptx = ctypes.create_string_buffer(n.value)
             N.nvrtcGetPTX(prog, ptx)
         N.nvrtcDestroyProgram(ctypes.byref(prog))
-        self.ptx[arch] = ptx.raw
         return ptx.raw
 
     def make_current(self, dev):
@@ -401,6 +520,9 @@ class Kernels(object):
     def _ctx(self, dev):
         """make card dev's primary context current in this thread; load the module there once"""
         cu = self.cu
+        if dev in self.mod:
+            self._chk(cu.cuCtxSetCurrent(self.mod[dev][0]), "cuCtxSetCurrent")
+            return self.mod[dev][1]
         d = ctypes.c_int()
         self._chk(cu.cuDeviceGet(ctypes.byref(d), dev), "cuDeviceGet")
         ctx = ctypes.c_void_p()
@@ -430,6 +552,8 @@ class Kernels(object):
                         raise
             fns = {}
             for k in KERNELS:
+                if k in HIP_ABSENT and is_hip():
+                    continue
                 f = ctypes.c_void_p()
                 self._chk(cu.cuModuleGetFunction(ctypes.byref(f), mod, k.encode()), "cuModuleGetFunction " + k)
                 fns[k] = f
@@ -469,17 +593,23 @@ class Kernels(object):
     def launch(self, dev, stream, name, grid, block, args):
         """args: a list of ("p", int) pointers, ("i", int), ("l", int) 64-bit, ("f", float)"""
         fns = self._ctx(dev)
-        vals = []
-        for kind, v in args:
-            if kind == "p":
-                vals.append(ctypes.c_void_p(int(v)))
+        if name not in fns and name in KERNELS_AUX:
+            self._aux(dev, fns)
+        if name not in fns and name in HIP_ABSENT:
+            raise RuntimeError("qx_gpu: %s is NVIDIA only (not built for AMD)" % name)
+        # each argument in its own 8-byte slot of one buffer (the values as the ctypes types would make them: the
+        # integers wrap to their width, a float rounds to single); the driver reads each slot at its own size
+        n = len(args)
+        buf = ctypes.create_string_buffer(8 * n)
+        for i, (kind, v) in enumerate(args):
+            if kind == "f":
+                _F32.pack_into(buf, 8 * i, ctypes.c_float(float(v)).value)
             elif kind == "i":
-                vals.append(ctypes.c_int(int(v)))
-            elif kind == "l":
-                vals.append(ctypes.c_longlong(int(v)))
-            else:
-                vals.append(ctypes.c_float(float(v)))
-        params = (ctypes.c_void_p * len(vals))(*[ctypes.cast(ctypes.pointer(v), ctypes.c_void_p) for v in vals])
+                _I32.pack_into(buf, 8 * i, int(v) & 0xFFFFFFFF)
+            else:                                            # "p", "l"
+                _I64.pack_into(buf, 8 * i, int(v) & 0xFFFFFFFFFFFFFFFF)
+        base = ctypes.addressof(buf)
+        params = (ctypes.c_void_p * n)(*range(base, base + 8 * n, 8))
         g = tuple(grid) + (1,) * (3 - len(grid))
         r = self.cu.cuLaunchKernel(fns[name], g[0], g[1], g[2], block, 1, 1, 0, ctypes.c_void_p(stream), params, None)
         self._chk(r, "launch " + name)
@@ -523,22 +653,80 @@ class Kernels(object):
     # of PyTorch's per-token ops; changes the decode's bits (the gate decides)
     QSAK = os.environ.get("KINDI_QXG_QSAK", "1") == "1"            # on by default since B32/B38 (gate 174/174)
 
+    def qsa_update(self, dev, st, pos, kx, vx, ik, kn, ikn, inv, half, eps, nkv, hd, di, ra, kc, vc, rk, bk, kv16=False):
+        """Write one QSA key/value row and its block key with no query work. kv16: fp16 caches kc / vc / rk
+        (k_qsa_prep_h, k_qsa_bkey_h)"""
+        self.launch(dev, st, "k_qsa_prep_h" if kv16 else "k_qsa_prep", (1, nkv + 1), hd,
+                    [("p", pos), ("p", 0), ("p", kx), ("p", vx), ("p", ik), ("p", 0), ("p", 0), ("p", kn),
+                     ("p", 0), ("p", inv), ("i", half), ("f", eps), ("i", 0), ("i", nkv), ("i", 0), ("i", di),
+                     ("p", 0), ("p", kc), ("p", vc), ("p", rk), ("p", 0)])
+        self.launch(dev, st, "k_qsa_bkey_h" if kv16 else "k_qsa_bkey", (1,), di,
+                    [("p", pos), ("p", rk), ("p", ikn), ("p", inv), ("i", half), ("f", eps), ("i", ra), ("p", bk)])
+
     def qsa(self, dev, st, T, pos, qg, kx, vx, ik, iq, qn, kn, iqn, ikn, inv, half, eps, nh, nkv, nih, hd, di, ra, nk,
-            nb, lmax, kc, vc, rk, bk, qo, qi, sc, sel, ok, part, out):
-        """the decode attention of T tokens at positions pos [T] (int64) after their projections (k_qsa_*)"""
-        self.launch(dev, st, "k_qsa_prep", (T, nh + nkv + nih + 1), hd,
+            nb, lmax, kc, vc, rk, bk, qo, qi, sc, sel, ok, part, out, kv16=False, gather=None):
+        """the decode attention of T tokens at positions pos [T] (int64) after their projections (k_qsa_*). kv16: the
+        K/V caches kc / vc and the raw indexer keys rk in fp16 (KINDI_QXG_KV16; the *_h kernels: the same steps on the
+        loaded values). gather (KINDI_QXG_KV_HOST, caches in host memory): (kg, vg, gid, row16): the selected rows
+        are copied to the card buffers kg / vg [T S rows] (k_row_gather2) and the attention reads them there (gid
+        [T, S]: t S + j), the same values in the same order: the same bits"""
+        h = "_h" if kv16 else ""
+        self.launch(dev, st, "k_qsa_prep" + h, (T, nh + nkv + nih + 1), hd,
                     [("p", pos), ("p", qg), ("p", kx), ("p", vx), ("p", ik), ("p", iq), ("p", qn), ("p", kn),
                      ("p", iqn), ("p", inv), ("i", half), ("f", eps), ("i", nh), ("i", nkv), ("i", nih), ("i", di),
                      ("p", qo), ("p", kc), ("p", vc), ("p", rk), ("p", qi)])
-        self.launch(dev, st, "k_qsa_bkey", (T,), di, [("p", pos), ("p", rk), ("p", ikn), ("p", inv), ("i", half),
-                                                      ("f", eps), ("i", ra), ("p", bk)])
-        self.launch(dev, st, "k_qsa_sel", (T,), 1024, [("p", pos), ("p", qi), ("p", bk), ("i", nb), ("i", nih),
-                                                       ("i", di), ("i", ra), ("i", nk), ("l", lmax), ("p", sc),
-                                                       ("p", sel), ("p", ok)])
+        self.launch(dev, st, "k_qsa_bkey" + h, (T,), di, [("p", pos), ("p", rk), ("p", ikn), ("p", inv), ("i", half),
+                                                          ("f", eps), ("i", ra), ("p", bk)])
+        # the block scores on k_qsa_scores (many blocks, coalesced key rows) before k_qsa_sel (on by default since
+        # 1.2, f12-moe: the same bits, the same per-lane dimension order; RTX 3090 330 W, Qwen4-35B-A3B Q4_K_M, 8K
+        # context: k_qsa_sel 6.10 -> 0.40 ms a token with the scores, decode 66.9 -> 108.8 tok/s; gate 187/194 as
+        # the control). KINDI_QXG_QSA_SCORE_TILES=0: the single-block scoring in k_qsa_sel.
+        prescore = (nb > nk and nih <= 4 and di <= 128 and not is_hip()
+                    and os.environ.get("KINDI_QXG_QSA_SCORE_TILES", "1") == "1")
+        score_args = [("p", pos), ("p", qi), ("p", bk), ("i", nb), ("i", nih), ("i", di), ("i", ra), ("i", nk)]
+        if prescore:
+            self.launch(dev, st, "k_qsa_scores", ((nb + 31) // 32, T), 128, score_args + [("p", sc)])
+        self.launch(dev, st, "k_qsa_sel", (T,), 1024, score_args + [("l", lmax), ("p", sc), ("p", sel), ("p", ok),
+                                                                  ("i", int(prescore))])
         S = min(nk, nb) * ra + ra - 1
-        self.launch(dev, st, "k_qsa_attn", (T, nkv, 16), hd, [("p", sel), ("p", ok), ("i", S), ("p", qo),
-                                                              ("p", kc), ("p", vc), ("i", nkv), ("i", nh // nkv),
+        rep = nh // nkv
+        attn = "k_qsa_attn"
+        if rep == 8 and hd == 256 and not is_hip():
+            import torch
+            mode = os.environ.get("KINDI_QXG_QSA_ATTN8", "auto")
+            if mode == "1" or (mode == "auto" and torch.cuda.get_device_capability(dev) == (8, 6)):
+                attn = "k_qsa_attn8"
+        grid = (T, nkv, 16)
+        if attn == "k_qsa_attn8" and S <= 16 * 192 and os.environ.get("KINDI_QXG_QSA_PH", "1") != "0":
+            # the phased k_qsa_attn8p<HB> (1.2, f12-moe): the same partials bit for bit, HB query heads a block
+            # (3080 at 8K: T=1 85.6 -> 31.1 us with 2, T=2 88 -> 43 with 4, T=4 116 -> 70 and T=8 223 -> 118 with
+            # 8). KINDI_QXG_QSA_PH=0: k_qsa_attn8
+            hb = 2 if T == 1 else 4 if T <= 3 else 8
+            attn, grid = "k_qsa_attn8p%d" % hb, (T, nkv, 16 * 8 // hb)
+        if gather is not None:
+            kg, vg, gid, row16 = gather
+            self.launch(dev, st, "k_row_gather2", (T * S,), 64, [("p", sel), ("p", kc), ("p", vc), ("p", kg),
+                                                                 ("p", vg), ("i", row16)])
+            sel, kc, vc = gid, kg, vg
+        self.launch(dev, st, attn + h, grid, hd, [("p", sel), ("p", ok), ("i", S), ("p", qo),
+                                                              ("p", kc), ("p", vc), ("i", nkv), ("i", rep),
                                                               ("p", part), ("p", pos), ("i", ra), ("i", min(nk, nb))])
+        self.launch(dev, st, "k_qsa_comb", (T, nh), hd, [("p", part), ("p", qg), ("i", nh), ("p", out)])
+
+    def qsa_sel_attn(self, dev, st, T, sel, ok, S, K, ra, qo, qg, kc, vc, nh, nkv, hd, pos, part, out, kv16=False):
+        """attention of T queries over selected cache positions (sel [T, S] int32, ok [T, S] uint8 in k_qsa_sel's
+        layout: the visible blocks' positions, padding, the tail), joined with the output gate of qg [T, nh, 2 hd]:
+        out [T, nh * hd]. The decode's kernels (k_qsa_attn8p8 for 8 query heads a KV head of 256 values and S up to
+        16 x 192, else k_qsa_attn); kv16: fp16 caches. part: [T, nh, 16, hd + 2] fp32"""
+        rep = nh // nkv
+        h = "_h" if kv16 else ""
+        if rep == 8 and hd == 256 and S <= 16 * 192 and not is_hip():
+            name, grid = "k_qsa_attn8p8", (T, nkv, 16)
+        else:
+            name, grid = "k_qsa_attn", (T, nkv, 16)
+        self.launch(dev, st, name + h, grid, hd, [("p", sel), ("p", ok), ("i", S), ("p", qo), ("p", kc), ("p", vc),
+                                                 ("i", nkv), ("i", rep), ("p", part), ("p", pos), ("i", ra),
+                                                 ("i", K)])
         self.launch(dev, st, "k_qsa_comb", (T, nh), hd, [("p", part), ("p", qg), ("i", nh), ("p", out)])
 
     def tp_xadd(self, dev, st, hin, mine, out, n, c, seq, slot_mine, flag_mine, slot_other, flag_other):
@@ -590,9 +778,7 @@ class Kernels(object):
         if self.DN == 256:                              # K-quant experts (qwen35moe): as the expert input
             self.quant256(dev, st, x, n, q, d)
         elif self.DN == 64:
-            nb = n // 64
-            self.launch(dev, st, "k_quant_w", ((nb + 7) // 8,), 256, [("p", x), ("l", nb), ("p", q), ("p", d),
-                                                                     ("i", 64)])
+            self.quant_w(dev, st, x, n, q, d, 64)
         else:
             self.quant(dev, st, x, n, q, d)
 
@@ -663,13 +849,24 @@ class Kernels(object):
                 and cols % self.XT_PER[ty] == 0 and ntiles <= 65535)
 
     def xmm_tile(self, dev, st, ty, cols, rows, ab, mats, part, ubase, tiles, ntiles, ptok, pslot, nsel, in_pair, xq,
-                 xs, out, ldo):
-        """k_xmm_tc's rows with the tiled GEMM; tiles: ntiles int4 (expert + ubase, first pair, end pair, 0) entries
-        of at most XT_BN pairs (qwen4exp_gpu.xtiles)"""
+                 xs, out, ldo, *, fine_scale=False, wide_pairs=False, strip_weights=False):
+        """Routed tile descriptors (expert + ubase, first pair, end pair, 0) in the selected tile width."""
         if ntiles:
-            self.launch(dev, st, self.XT_KERNEL[ty], (rows // self.XT_BM, ntiles), 256,
+            if wide_pairs:
+                kernel = "k_xtile_q4k_d_a64" if fine_scale else self.XT_KERNEL_D[ty]
+                block_rows = self.XT_BM_D
+            else:
+                kernel = ("k_xtile_q4k_a64_strip" if strip_weights else
+                          "k_xtile_q4k_a%d" % ab if fine_scale else self.XT_KERNEL[ty])
+                block_rows = self.XT_BM
+            self.launch(dev, st, kernel, (rows // block_rows, ntiles), 256,
                         [("i", cols), ("i", ab), ("p", mats), ("i", part), ("i", ubase), ("p", tiles), ("p", ptok),
                          ("p", pslot), ("i", nsel), ("i", in_pair), ("p", xq), ("p", xs), ("p", out), ("i", ldo)])
+
+    def pack_q4k_strips(self, dev, st, mats, weights, packed, experts, part, cols, rows):
+        vectors = (cols // 256) * rows * 9
+        self.launch(dev, st, "k_xpack_q4k_strips", ((vectors + 127) // 128, experts), 128,
+                    [("p", mats), ("p", weights), ("p", packed), ("i", part), ("i", cols), ("i", rows)])
 
     # the dense prompt GEMM's 64 x 128 tiles (k_xtile_*_d: each weight slice decoded once per 128 tokens)
     XT_KERNEL_D = {12: "k_xtile_q4k_d", 14: "k_xtile_q6k_d", 13: "k_xtile_q5k_d"}
@@ -699,8 +896,16 @@ class Kernels(object):
         self.launch(dev, st, "k_silu_mul", ((n + 255) // 256,), 256, [("p", g), ("p", v), ("p", h), ("l", n)])
 
     def quant256(self, dev, st, x, n, q, d):
-        nb = n // 256                                   # k_quant256's bits, one warp a block (k_quant_w)
-        self.launch(dev, st, "k_quant_w", ((nb + 7) // 8,), 256, [("p", x), ("l", nb), ("p", q), ("p", d), ("i", 256)])
+        self.quant_w(dev, st, x, n, q, d, 256)
+
+    def quant_w(self, dev, st, x, n, q, d, block):
+        nb = n // block
+        self.launch(dev, st, "k_quant_w", ((nb + 7) // 8,), 256, [("p", x), ("l", nb), ("p", q), ("p", d), ("i", block)])
+
+    def silu_quant_w(self, dev, st, gate, up, n, q, d, block):
+        nb = n // block
+        self.launch(dev, st, "k_silu_quant_w", ((nb + 7) // 8,), 256,
+                    [("p", gate), ("p", up), ("l", nb), ("p", q), ("p", d), ("i", block)])
 
     _shapes_ok = set()
 
@@ -744,43 +949,54 @@ class Kernels(object):
         return self.FSLOTS and ty in tys and n % XG_PER[ty] == 0 and n % 32 == 0 and n // XG_PER[ty] <= maxblk
 
     def gate_up_slots(self, dev, st, ty, K, F, nsel, idx, slotmap, hot, rowbytes, xq, xd, h, tok_nsel=None,
-                      min_slot=0):
+                      min_slot=0, end_slot=2**31 - 1):
         """nsel slots; slot s reads input row s // tok_nsel (default: one token, all slots on row 0)"""
         self.check_shape(K, F)
         if self.fslots(ty, K, 40, (18, 21, 22, 23)):
             nw = 256 // self.FS_GL
             self.launch(dev, st, "k_fgu", ((F + nw - 1) // nw, nsel), 256,
                         [("i", ty), ("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes),
-                         ("p", xq), ("p", xd), ("p", h), ("i", tok_nsel or nsel), ("i", min_slot)])
+                         ("p", xq), ("p", xd), ("p", h), ("i", tok_nsel or nsel), ("i", min_slot), ("i", end_slot)])
             return
-        if not is_hip() and self.KS4 and ty == 12 and K % 256 == 0:
-            # Q4_K: a warp a row, 16-byte loads (k_gus4: k_gate_up_slots' bits)
-            self.launch(dev, st, "k_gus4", ((F + 7) // 8, nsel), 256,
+        if not is_hip() and K % 256 == 0 and ((self.KS4 and ty == 12) or (self.KS56 and ty == 13)):
+            # Q4_K (k_gus4) and Q5_K (k_gus5): a warp a row, 16-byte loads (k_gate_up_slots' bits)
+            self.launch(dev, st, "k_gus4" if ty == 12 else "k_gus5", ((F + 7) // 8, nsel), 256,
                         [("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes), ("p", xq),
-                         ("p", xd), ("p", h), ("i", tok_nsel or nsel), ("i", min_slot)])
+                         ("p", xd), ("p", h), ("i", tok_nsel or nsel), ("i", min_slot), ("i", end_slot)])
             return
         self.launch(dev, st, "k_gate_up_slots", ((F + 15) // 16, nsel), 128,
                     [("i", ty), ("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes),
-                     ("p", xq), ("p", xd), ("p", h), ("i", tok_nsel or nsel), ("i", min_slot)])
+                     ("p", xq), ("p", xd), ("p", h), ("i", tok_nsel or nsel), ("i", min_slot), ("i", end_slot)])
 
-    def down_slots(self, dev, st, tyg, ty, K, F, nsel, idx, slotmap, hot, rowbytes, hq, hd, parts, min_slot=0):
+    def down_slots(self, dev, st, tyg, ty, K, F, nsel, idx, slotmap, hot, rowbytes, hq, hd, parts, min_slot=0, end_slot=2**31 - 1):
         self.check_shape(K, F)
         if (self.DN == 64 and K % 16 == 0 and self.fslots(ty, F, 24, (20, 42))
                 and self.fslots(tyg, K, 40, (18, 21, 22, 23))):
             rbg = (K // XG_PER[tyg]) * XG_BYTES[tyg]
             self.launch(dev, st, "k_fdn", (K // 16, nsel), 256,
                         [("i", ty), ("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes),
-                         ("l", 2 * F * rbg), ("p", hq), ("p", hd), ("p", parts), ("i", min_slot)])
+                         ("l", 2 * F * rbg), ("p", hq), ("p", hd), ("p", parts), ("i", min_slot), ("i", end_slot)])
             return
         if not is_hip() and self.KS4 and ty == 12 and tyg == 12 and self.DN == 256 and K % 256 == 0 and F % 256 == 0:
             # Q4_K gate/up and down, 256-value down inputs: 8 lanes a row, 16-byte loads (k_dns4: k_down_slots' bits)
             self.launch(dev, st, "k_dns4", ((K + 31) // 32, nsel), 256,
                         [("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes),
-                         ("l", 2 * F * (K // 256) * 144), ("p", hq), ("p", hd), ("p", parts), ("i", min_slot)])
+                         ("l", 2 * F * (K // 256) * 144), ("p", hq), ("p", hd), ("p", parts), ("i", min_slot), ("i", end_slot)])
+            return
+        if (not is_hip() and self.KS56 and tyg in (12, 13) and ty in (13, 14)
+                and self.DN == 256 and K % 256 == 0 and F % 256 == 0):
+            # mixed K-quant experts (unsloth's Qwen4 UD files: Q4_K / Q5_K gate and up, Q5_K / Q6_K down), 256-value
+            # down inputs: k_dns5 (8 lanes a row, as k_dns4) and k_dns6 (k_down_slots' Q6_K row pair, one format):
+            # k_down_slots' bits
+            offset = 2 * F * (K // 256) * (144 if tyg == 12 else 176)
+            name, threads = ("k_dns5", 256) if ty == 13 else ("k_dns6", 128)
+            self.launch(dev, st, name, (K // 32, nsel), threads,
+                        [("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes),
+                         ("l", offset), ("p", hq), ("p", hd), ("p", parts), ("i", min_slot), ("i", end_slot)])
             return
         self.launch(dev, st, "k_down_slots", ((K // 2 + 15) // 16, nsel), 128,
                     [("i", tyg), ("i", ty), ("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot),
-                     ("l", rowbytes), ("p", hq), ("p", hd), ("p", parts), ("i", self.DN), ("i", min_slot)])
+                     ("l", rowbytes), ("p", hq), ("p", hd), ("p", parts), ("i", self.DN), ("i", min_slot), ("i", end_slot)])
 
     def combine_sel(self, dev, st, nsel, K, w, idx, slotmap, hotp, coldp, out):
         self.launch(dev, st, "k_combine_sel", ((K + 255) // 256,), 256,
@@ -802,6 +1018,16 @@ class Kernels(object):
         self.launch(dev, st, "k_write", ((G * n + 255) // 256,), 256,
                     [("p", hin), ("p", y), ("p", y2), ("p", sdot), ("p", wr), ("p", out), ("i", G), ("i", n)])
 
+    def write_rms(self, dev, st, hin, y, y2, sdot, wr, out, G, n, nw, hn, eps, comb=None):
+        """k_write (comb: (nsel, w, idx, slotmap, hotp, coldp), k_combine_sel's arguments, makes y) and k_rms_g of
+        the written streams with norm weights nw into hn, in one launch; the same bits"""
+        nsel, w, idx, slotmap, hotp, coldp = comb if comb is not None else (0, 0, 0, 0, 0, 0)
+        assert n <= 4096 and nsel <= 16
+        self.launch(dev, st, "k_write_rms", (G,), 1024,
+                    [("i", nsel), ("p", w), ("p", idx), ("p", slotmap), ("p", hotp), ("p", coldp), ("p", y),
+                     ("p", hin), ("p", y2), ("p", sdot), ("p", wr), ("p", out), ("p", nw), ("p", hn), ("i", n),
+                     ("f", eps)])
+
     def dot(self, dev, st, x, v, n, out):
         self.launch(dev, st, "k_dot", (1,), 256, [("p", x), ("p", v), ("i", n), ("p", out)])
 
@@ -816,7 +1042,12 @@ class Kernels(object):
     def launch3(self, dev, st, name, grid, block, args):
         self.launch(dev, st, name, grid, block, args)
 
-    def rms_gT(self, dev, st, h, w, out, G, n, eps, T):
+    def rms_gT(self, dev, st, h, w, out, G, n, eps, T, out16=0):
+        """out16 (optional): the same rows as fp16 too (k_rms_gT16)"""
+        if out16:
+            self.launch(dev, st, "k_rms_gT16", (G, 1, T), 256, [("p", h), ("p", w), ("p", out), ("p", out16),
+                                                               ("i", n), ("f", eps), ("l", G * n)])
+            return
         self.launch(dev, st, "k_rms_gT", (G, 1, T), 256, [("p", h), ("p", w), ("p", out), ("i", n), ("f", eps),
                                                          ("l", G * n)])
 
@@ -847,8 +1078,8 @@ class Kernels(object):
                     [("p", x), ("p", state), ("p", w), ("p", y), ("i", C), ("i", kw), ("i", T), ("l", ldx),
                      ("p", hist)])
 
-    def gdn1T(self, dev, st, nk, nv, conv, b, a, ssm_a, dtb, S, out, T, ldconv, ldba, ldout, Shist):
-        self.launch(dev, st, "k_gdn1T", (nv, 4), 128,
+    def gdn1T(self, dev, st, nk, nv, conv, b, a, ssm_a, dtb, S, out, T, ldconv, ldba, ldout, Shist, *, compact=False):
+        self.launch(dev, st, "k_gdn1T_compact" if compact else "k_gdn1T", (nv, 4), 128,
                     [("i", nk), ("p", conv), ("p", b), ("p", a), ("p", ssm_a), ("p", dtb), ("p", S), ("p", out),
                      ("i", T), ("l", ldconv), ("l", ldba), ("l", ldout), ("p", Shist)])
 
@@ -939,9 +1170,13 @@ class Kernels(object):
     # Qwen4-35B-A3B) when no drafting window must repeat a single step's bits (no MTP head); 1: on; 0: off
     DV8 = os.environ.get("KINDI_QXG_DV8", "auto")
     dv8_model = False
+    dv8i = False               # set by the model (fast mode, KINDI_QXG_DV8I=1): one-token Q8R products on k_dv8i
     # KINDI_QXG_KS4=1 (default, q4perf): the one-token Q4_K expert slots on k_gus4 / k_dns4 (the same bits as
     # k_gate_up_slots / k_down_slots: exact integer sums per superblock, the float steps in the same order); 0: off
     KS4 = os.environ.get("KINDI_QXG_KS4", "1") == "1"
+    # KINDI_QXG_KS56=1 (default): the one-token Q5_K gate/up (k_gus5) and Q5_K / Q6_K down (k_dns5 / k_dns6) expert
+    # slots, for mixed K-quant experts (Qwen4 UD files); the same bits as k_gate_up_slots / k_down_slots; 0: off
+    KS56 = os.environ.get("KINDI_QXG_KS56", "1") == "1"
     # KINDI_QXG_FACT (q4perf, 1.0): Q4_K experts on float activations (k_xsplit, k_gus4f / k_dns4f, k_xf_q4k): set by
     # the model (Qwen4-35B-A3B: on unless KINDI_QXG_FACT=0)
     FACT = False
@@ -988,6 +1223,8 @@ class Kernels(object):
     # KINDI_QXG_XR8 (AMD; default on in the fast mode, off on the exact path): the prompt's float activations as two
     # int8 levels (k_xres8, k_xr8_wt: both products on int8 WMMA, no fp16 operands; residual about 2^-16 of a block's
     # largest value against k_xr_wt's 2^-19). 780M Qwen4 read 512 301 -> 340, 4K 373 -> 384 tok/s
+    # the precise prompt experts' tile choice (qwen4exp_gpu._experts_dev; KINDI_QXG_XF_N32 overrides)
+    XF_N32 = "compact-auto"
     FR8 = os.environ.get("KINDI_QXG_XR8", "1" if os.environ.get("KINDI_FAST", "1") == "1" else "0") == "1" and is_hip()
 
     # KINDI_QXG_XR24=1 (AMD, precise candidate): three int8 levels (k_xres24, k_xr24_wt*: about 2^-24 of a block's
@@ -1055,9 +1292,10 @@ class Kernels(object):
         self.fpack_into(dev, st, x, rows, cols, bufs)
         return bufs
 
-    def ftile(self, dev, st, cols, rows, mats, part, tiles, ntiles, ptok, pslot, nsel, in_pair, bufs, out, ldo, bn=64):
+    def ftile(self, dev, st, cols, rows, mats, part, tiles, ntiles, ptok, pslot, nsel, in_pair, bufs, out, ldo, bn=64,
+              *, strip_weights=False, short_tiles=None):
         """the Q4_K expert rows on float activations from an fpack (k_xr_q4k or k_xf_q4k; AMD k_xr_wt*). bn: the tile
-        list's pairs a tile (64; AMD also 32 or 16)"""
+        list's pairs per tile (64, 32 or 16)"""
         if self.FR24:
             q8, sx, r8, sr, t8, sv, xs = bufs
             name = {64: "k_xr24_wt", 32: "k_xr24_wt32", 16: "k_xr24_wt16"}[bn]
@@ -1090,7 +1328,7 @@ class Kernels(object):
         else:
             hi, lo, xs = bufs
             self.xf_tile(dev, st, cols, rows, mats, part, tiles, ntiles, ptok, pslot, nsel, in_pair, hi.data_ptr(),
-                         lo.data_ptr(), xs.data_ptr(), out, ldo, bn)
+                         lo.data_ptr(), xs.data_ptr(), out, ldo, bn, strip_weights=strip_weights, short_tiles=short_tiles)
 
     def hg_wt(self, dev, st, x, w16, y, T, N, K, ldy):
         """y [T, N] fp32 = x [T, K] fp32 (rounded to fp16) . w16 [N, K]^T on WMMA (AMD gfx11 / gfx12; K a multiple
@@ -1151,38 +1389,134 @@ class Kernels(object):
                         [("i", cols), ("p", mats), ("i", part), ("p", tiles), ("p", ptok), ("p", pslot), ("i", nsel),
                          ("i", in_pair), ("p", q8), ("p", sx), ("p", r), ("p", xs), ("p", out), ("i", ldo)])
 
-    # KINDI_QXG_FXL (AMD; default on gfx12, off on gfx11): the float decode slots with the inputs in shared memory
+    # KINDI_QXG_FXL (AMD; default on gfx12, off on gfx11): float decode slots with inputs in shared memory
     # (k_gus4fl / k_dns4fl: fewer registers, more waves; the same bits). R9700 write 66.3 -> 67.8; 780M 17.9 -> 15.3-16.8
     FXL = os.environ.get("KINDI_QXG_FXL", "auto") == "1" and is_hip()
 
-    def fxl_on(self, dev):
+    def fxl_on(self, dev, width):
         v = os.environ.get("KINDI_QXG_FXL", "auto")
-        if not is_hip() or v == "0":
+        if not is_hip() or width > 4096 or v == "0":
             return False
         return v == "1" or _gfx(dev).startswith("gfx12")
 
-    def gate_up_slots_f(self, dev, st, K, F, nsel, idx, slotmap, hot, rowbytes, x, xs, h, tok_nsel=None, min_slot=0):
-        self.launch(dev, st, "k_gus4fl" if self.fxl_on(dev) else "k_gus4f", ((F + 15) // 16, nsel), 256,
+    def gate_up_slots_f(self, dev, st, K, F, nsel, idx, slotmap, hot, rowbytes, x, xs, h, tok_nsel=None, min_slot=0, end_slot=2**31 - 1):
+        self.launch(dev, st, "k_gus4fl" if self.fxl_on(dev, K) else "k_gus4f", ((F + 15) // 16, nsel), 256,
                     [("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes), ("p", x), ("p", xs),
-                     ("p", h), ("i", tok_nsel or nsel), ("i", min_slot)])
+                     ("p", h), ("i", tok_nsel or nsel), ("i", min_slot), ("i", end_slot)])
 
-    def down_slots_f(self, dev, st, K, F, nsel, idx, slotmap, hot, rowbytes, h, hs, parts, min_slot=0):
-        self.launch(dev, st, "k_dns4fl" if self.fxl_on(dev) else "k_dns4f", ((K + 127) // 128, nsel), 256,
+    def down_slots_f(self, dev, st, K, F, nsel, idx, slotmap, hot, rowbytes, h, hs, parts, min_slot=0, end_slot=2**31 - 1):
+        self.launch(dev, st, "k_dns4fl" if self.fxl_on(dev, F) else "k_dns4f", ((K + 127) // 128, nsel), 256,
                     [("i", K), ("i", F), ("p", idx), ("p", slotmap), ("p", hot), ("l", rowbytes),
-                     ("l", 2 * F * (K // 256) * 144), ("p", h), ("p", hs), ("p", parts), ("i", min_slot)])
+                     ("l", 2 * F * (K // 256) * 144), ("p", h), ("p", hs), ("p", parts), ("i", min_slot), ("i", end_slot)])
 
     def xf_tile(self, dev, st, cols, rows, mats, part, tiles, ntiles, ptok, pslot, nsel, in_pair, xh, xl, xs, out, ldo,
-                bn=64):
-        """Q4_K expert rows on float activations (k_xf_q4k: 128 rows x up to 64 pairs a tile; AMD k_xf_wt*)"""
-        if bn != 64 and not is_hip():
-            raise ValueError("k_xf_q4k takes 64-pair tiles only")
+                bn=64, *, strip_weights=False, short_tiles=None):
+        """Q4_K expert rows on float activations, with 128 weight rows per tile."""
+        hip = is_hip()
+        if bn not in (16, 32, 64):
+            raise ValueError("unsupported tile width for the Q4_K float product")
+        if strip_weights and (hip or bn != 64):
+            raise ValueError("Q4_K weight strips require the CUDA 64-pair float tile")
         if ntiles:
-            name = {64: "k_xf_wt", 32: "k_xf_wt32", 16: "k_xf_wt16"}[bn] if is_hip() else "k_xf_q4k"
-            if is_hip() and str(bn) in os.environ.get("KINDI_QXG_XFSB", "16,32").split(","):
-                name = {16: "k_xf_wt16s", 32: "k_xf_wt32s"}.get(bn, name)   # (one shared buffer: more blocks a CU)
+            single_buffer = os.environ.get("KINDI_QXG_XF_SINGLE_BUFFER", "0")
+            threads = 256
+            if hip:
+                name = {64: "k_xf_wt", 32: "k_xf_wt32", 16: "k_xf_wt16"}[bn]
+                if str(bn) in os.environ.get("KINDI_QXG_XFSB", "16,32").split(","):
+                    name = {16: "k_xf_wt16s", 32: "k_xf_wt32s"}.get(bn, name)
+            elif bn == 16 or (bn == 32 and os.environ.get("KINDI_QXG_XF_N32", self.XF_N32)
+                                in ("compact", "compact-auto")):
+                # KINDI_QXG_XF_STAGED (1.2, default 16): the 16-pair product (and with 32 or 16,32 the 32-pair one)
+                # with the raw Q4_K bytes staged by cp.async, two 32-value sub-blocks a stage (k_xf_q4k_n16s2,
+                # k_xf_q4k_n32s); the same bits as k_xf_q4k_reuse_header_n16 / _n32. Qwen4's routing, sustained:
+                # 3080 at 190 W, 512 tokens gate / up / down 977 / 963 / 913 -> 746 / 754 / 697 us; 3090 at 350 W
+                # 596 / 598 / 593 -> 596 / 601 / 557 us. 32 pairs (2K): 3080 1.10 / 1.10 / 1.00x, 3090 0.91 / 0.91 /
+                # 0.86x, so off. 0: the old ones.
+                # KINDI_QXG_XF_HI=1 (fast mode trial, off): the inputs' fp16 rounding alone, no lo term (the fast
+                # dense GEMMs' rounding; rel 2.2e-4 against the precise product; 16 pairs: four sub-blocks a stage):
+                # 3090 kernels 1.4-1.6x, read 512 / 2K / 8K +16 / +15 / +12%, fast gate 184 of 194 (187 without)
+                name, threads = ("k_xf_q4k_reuse_header_n16" if bn == 16 else "k_xf_q4k_reuse_header_n32"), 128
+                hi = os.environ.get("KINDI_QXG_XF_HI", "0") == "1" and os.environ.get("KINDI_FAST", "1") != "0"
+                if (hi or str(bn) in os.environ.get("KINDI_QXG_XF_STAGED", "16").split(",")) and cols % 256 == 0:
+                    name = {(16, False): "k_xf_q4k_n16s2", (16, True): "k_xf_q4k_n16s_hi",
+                            (32, False): "k_xf_q4k_n32s", (32, True): "k_xf_q4k_n32s_hi"}[(bn, hi)]
+            elif bn == 32:
+                name = "k_xf_q4k_n32"
+            elif strip_weights:
+                name = "k_xf_q4k_strips"
+            elif single_buffer == "1":
+                name = "k_xf_q4k_sb"
+            elif single_buffer == "header":
+                name = "k_xf_q4k_reuse_header_sb"
+            else:
+                header = os.environ.get("KINDI_QXG_XF_REUSE_HEADER", "auto")
+                reuse = os.environ.get("KINDI_QXG_XF_REUSE_CODES", "auto")
+                auto_reuse = False
+                if reuse == "auto" and header != "1":
+                    import torch
+                    # Select the measured profile. The RTX 3060 header variant regresses on the down projection.
+                    auto_reuse = (torch.cuda.get_device_capability(dev) == (8, 6)
+                                  and torch.cuda.get_device_name(dev).endswith("RTX 3090"))
+                if header == "1" or (header == "gate-up" and part < 2) or (header == "auto" and auto_reuse):
+                    name = "k_xf_q4k_reuse_header"
+                else:
+                    name = "k_xf_q4k_reuse_codes" if reuse == "1" or auto_reuse else "k_xf_q4k"
+            args = [("i", cols), ("p", mats), ("i", part), ("p", tiles), ("p", ptok), ("p", pslot), ("i", nsel),
+                    ("i", in_pair), ("p", xh), ("p", xl), ("p", xs), ("p", out), ("i", ldo)]
+            grid = (rows // 128, ntiles)
+            self.launch(dev, st, name, grid, threads, args)
+            if short_tiles is not None:
+                tail_ptr, tail_count = short_tiles
+                args[3] = ("p", tail_ptr)
+                self.launch(dev, st, "k_xf_q4k_reuse_header_n32", (rows // 128, tail_count), 128, args)
+
+    def xf_split_short_tiles(self, dev, st, tiles, short_tiles, ntiles):
+        self.launch(dev, st, "k_xf_split_short_tiles", ((ntiles + 127) // 128,), 128,
+                    [("p", tiles), ("p", short_tiles), ("i", ntiles)])
+
+    def xf_gate_up(self, dev, st, cols, rows, mats, tiles, ntiles, ptok, bufs, out, bn=32):
+        """Compute SiLU(gate) * up with shared input fragments."""
+        hi, lo, xs = bufs
+        name = "k_xf_q4k_gu64" if bn == 64 else "k_xf_q4k_gu"
+        self.launch(dev, st, name, (rows // 64, ntiles), 256,
+                    [("i", cols), ("p", mats), ("p", tiles), ("p", ptok), ("p", hi.data_ptr()),
+                     ("p", lo.data_ptr()), ("p", xs.data_ptr()), ("p", out), ("i", rows)])
+
+    def xf_gate_up_pack(self, dev, st, cols, rows, mats, tiles, ntiles, ptok, bufs, packed):
+        """Write a 64-pair gate/up tile directly in the down projection's activation format."""
+        self.launch(dev, st, "k_xf_q4k_gu64_pack", (rows // 64, ntiles), 256,
+                    [("i", cols), ("p", mats), ("p", tiles), ("p", ptok)]
+                    + [("p", buf.data_ptr()) for buf in (*bufs, *packed)] + [("i", rows)])
+
+    def xf_up_pack(self, dev, st, cols, rows, mats, tiles, ntiles, ptok, bufs, gate, packed):
+        """Apply SiLU to the existing gate and pack the precise up product for down."""
+        self.launch(dev, st, "k_xf_q4k_up_pack", (rows // 128, ntiles), 256,
+                    [("i", cols), ("p", mats), ("p", tiles), ("p", ptok)]
+                    + [("p", buf.data_ptr()) for buf in (*bufs, gate, *packed)] + [("i", rows)])
+
+    def xf_half_layer(self, dev, st, experts, cols, rows, mats, part, tiles, ntiles, ptok, pslot, nsel,
+                      packed, x, out, *, gate=None, activation_residual=None, reuse=None):
+        """Run routed FP16 tiles with inline expansion or the caller's reusable weight buffer."""
+        if packed is None:
+            reuse = reuse or os.environ.get("KINDI_QXG_XF_HALF_REUSE_CODES", "0")
+            name = {"1": "k_xf_q4k_h16_reuse_codes", "header": "k_xf_q4k_h16_reuse_header"}.get(
+                reuse, "k_xf_q4k_h16_inline")
+            args = [("i", cols), ("p", mats), ("i", part), ("p", tiles), ("p", ptok), ("p", pslot),
+                    ("i", nsel), ("i", int(part == 2)), ("p", x), ("p", out), ("i", rows)]
+            if gate is not None:
+                name = "k_xf_q4k_h16_up_silu"
+                args.append(("p", gate))
+            elif activation_residual is not None:
+                name = "k_xf_q4k_h16_activation_residual"
+                args.append(("p", activation_residual))
             self.launch(dev, st, name, (rows // 128, ntiles), 256,
-                        [("i", cols), ("p", mats), ("i", part), ("p", tiles), ("p", ptok), ("p", pslot), ("i", nsel),
-                         ("i", in_pair), ("p", xh), ("p", xl), ("p", xs), ("p", out), ("i", ldo)])
+                        args)
+            return
+        self.launch(dev, st, "k_xdeq_q4k", (cols // 32, rows // 32, experts), 256,
+                    [("p", mats), ("i", part), ("i", rows), ("i", cols), ("p", packed)])
+        self.launch(dev, st, "k_xf_q4k_h16", (rows // 128, ntiles), 256,
+                    [("i", cols), ("p", packed), ("p", tiles), ("p", ptok), ("p", pslot), ("i", nsel),
+                     ("i", int(part == 2)), ("p", x), ("p", out), ("i", rows)])
 
     def dv8_on(self, ty):
         if is_hip() or ty not in (0, 8, 30, 108) or self.DV8 == "0":
@@ -1194,7 +1528,10 @@ class Kernels(object):
         """(code, rows per block) of k_dv8: code = split + 16 * RW (the kernel's lanes-a-row rule, dv8_units). RW rows
         share each lane's inputs (3090, Qwen4-35B-A3B Q8_0: the 248,320-row head 1,115 -> 633 us with RW 4, the
         8,192-row matrices 44 -> 28 us and the 2,048 x 4,096 ones 25 -> 17 us with RW 2; the 8,192 x 256 mixer rows
-        8.1 -> 6.2 and the 256 x 8,192 ones on split warps 9.2 -> 6.6 us with RW 2: decode 8.89 -> 8.26 ms a token)"""
+        8.1 -> 6.2 and the 256 x 8,192 ones on split warps 9.2 -> 6.6 us with RW 2: decode 8.89 -> 8.26 ms a token).
+        The RW of a Q8R matrix (the engine's dense copies) does not change its bits (K1200, 12-16: every Qwen4 shape
+        the same output at RW 1, 2 and 4); a raw Q8_0 matrix's does (its unaligned 34-byte loads compile otherwise).
+        Maxwell takes RW 4 everywhere (Model._maxwell_pass: M4000 1.3-1.4x on the products)"""
         env = os.environ.get
         units = cols // 32 if ty in (8, 108) else cols // 8 if ty == 30 else cols // 4
         lpr = min(32, units)
@@ -1218,8 +1555,69 @@ class Kernels(object):
         units = cols // 32 if ty in (8, 108) else cols // 8 if ty == 30 else cols // 4
         return cols % 256 == 0 and (units >= 32 or 32 % units == 0)
 
-    def dense8m(self, dev, st, desc, nm, nblocks, X, cols=0, dv8=False):
-        """dv8: every matrix of the list is Q8_0 / BF16 / F32, planned with dv8_plan (k_dv8m)"""
+    @staticmethod
+    def dv8T_rwmax():
+        rw = int(os.environ.get("KINDI_QXG_DV8T_RW", "0"))
+        return rw if rw in (1, 2, 4) else 4
+
+    @staticmethod
+    def dv8T_plan(ty, rows, cols, T):
+        """(code, rows per block) of k_dv8T / k_dv8mT: k_dv8's plan, with KINDI_QXG_DV8T_RW (1, 2 or 4) rows a warp
+        when set (the rows a warp change no row's bits: each row keeps k_dv8's lanes, units and sums)"""
+        code, rpb = Kernels.dv8_plan(ty, rows, cols)
+        rw = int(os.environ.get("KINDI_QXG_DV8T_RW", "0"))
+        if rw in (1, 2, 4):            # (the T kernels are built with XG_DV8T_RWMAX = this)
+            split, old = code & 15, code >> 4
+            code, rpb = split + 16 * rw, rpb // old * rw
+        if (cols >= 1024 or ty != 108) and Kernels.dv8T_smem_ok(ty, rows, cols, T):
+            rpb = 8 * (code >> 4)      # k_dv8Ts: each warp takes whole rows (all their split slices)
+        return code, rpb
+
+    @staticmethod
+    def dv8T_smem_ok(ty, rows, cols, T, multi=False):
+        """k_dv8Ts / k_dv8mTs for this matrix: Q8R rows of 256 or 512 values (dv8T_smem_short) or of at least 1,024
+        values (32 lanes a row), BF16 and F32 rows (256+ values: 32 lanes a row), 2+ tokens. Split-warp rows (fewer than 2,048) only in a k_dv8mTs list (multi: the
+        list carries their partials and counters, dv8T_smem_split; KINDI_QXG_DV8TSPLIT=0 keeps them on k_dv8mT).
+        KINDI_QXG_DV8TS=0: k_dv8T for every matrix; the same bits"""
+        if os.environ.get("KINDI_QXG_DV8TS", "1") == "0" or T < 2 or cols % 256 or ty not in (108, 30, 0):
+            return False
+        if ty == 108 and (os.environ.get("KINDI_QXG_DV8_ACC4", "0") == "1" or not (cols in (256, 512) or cols >= 1024)):
+            return False                    # (dv8T_unit has k_dv8's single running sum; Q8R short rows: 8 or 16 units)
+        split = Kernels.dv8_plan(ty, rows, cols)[0] & 15
+        return split == 1 or (multi and os.environ.get("KINDI_QXG_DV8TSPLIT", "1") != "0")
+
+    @staticmethod
+    def dv8Ts_split(ty, rows, cols, T):
+        """(split slices S, blocks, partial floats, counters) of a split-warp matrix in a k_dv8mTs list"""
+        code, _ = Kernels.dv8T_plan(ty, rows, cols, T)
+        S, rpb = code & 15, 8 * (code >> 4)
+        groups = (rows + rpb - 1) // rpb
+        return S, groups * S, S * T * rows, groups
+
+    def dv8T(self, dev, st, ty, W, rows, cols, rb, X, T, Y):
+        """T <= 8 tokens through one matrix on k_dv8T: each token's row has the bits of its own k_dv8 launch"""
+        split, rpb = self.dv8T_plan(ty, rows, cols, T)
+        if self.dv8T_smem_ok(ty, rows, cols, T):
+            self.launch(dev, st, "k_dv8Ts", ((rows + rpb - 1) // rpb,), 256, [("i", ty), ("p", W), ("i", rows),
+                        ("i", cols), ("l", rb), ("p", X), ("p", Y), ("i", split), ("i", T)])
+            return
+        self.launch(dev, st, "k_dv8T", ((rows + rpb - 1) // rpb,), 256,
+                    [("i", ty), ("p", W), ("i", rows), ("i", cols), ("l", rb), ("p", X), ("p", Y), ("i", split),
+                     ("i", T)])
+
+    def dv8mT(self, dev, st, desc, nm, nblocks, X, T, smem=False):
+        """k_dv8m for T <= 8 tokens (desc planned with dv8T_plan; outputs [T][rows]); smem: every matrix of the list
+        dv8T_smem_ok (k_dv8mTs)"""
+        self.launch(dev, st, "k_dv8mTs" if smem else "k_dv8mT", (nblocks,), 256,
+                    [("p", desc), ("i", nm), ("p", X), ("i", T)])
+
+    def dense8m(self, dev, st, desc, nm, nblocks, X, cols=0, dv8=False, dv8i=False):
+        """dv8: every matrix of the list is Q8_0 / BF16 / F32, planned with dv8_plan (k_dv8m); dv8i: every one Q8R, on
+        k_dv8im (the input quantized once, k_xq16; needs cols)"""
+        if dv8 and dv8i:
+            keep, xq, xs = self.xq16_buf(dev, st, X, cols)
+            self.launch(dev, st, "k_dv8im", (nblocks,), 256, [("p", desc), ("i", nm), ("p", xq), ("p", xs)])
+            return
         if dv8:
             self.launch(dev, st, "k_dv8m", (nblocks,), 256, [("p", desc), ("i", nm), ("p", X)])
             return
@@ -1231,6 +1629,10 @@ class Kernels(object):
     def dense8_1(self, dev, st, ty, W, rows, cols, rb, X, Y, split):
         """one token through one matrix with k_dense8 (split warps a row); Q8_0 / F32 on k_dv8 when dv8_on"""
         if self.dv8_on(ty) and self.dv8_shape_ok(ty, cols):
+            if self.dv8i_ok((ty,)):
+                keep, xq, xs = self.xq16_buf(dev, st, X, cols)
+                self.dense8i_1(dev, st, W, rows, cols, rb, xq, xs, Y)
+                return
             split, rpb = self.dv8_plan(ty, rows, cols)                # (split: the plan's code)
             self.launch(dev, st, "k_dv8", ((rows + rpb - 1) // rpb,), 256,
                         [("i", ty), ("p", W), ("i", rows), ("i", cols), ("l", rb), ("p", X), ("p", Y), ("i", split)])
@@ -1240,6 +1642,50 @@ class Kernels(object):
         self.launch(dev, st, "k_dense8", ((rows + rpb - 1) // rpb,), 256,
                     [("i", ty), ("p", W), ("i", rows), ("i", cols), ("l", rb), ("p", X), ("p", Y), ("i", split),
                      ("p", xq)])
+
+    def dv8i_ok(self, tys):
+        """the one-token products of these matrix types on k_dv8i (every one Q8R, fast mode, CUDA)"""
+        return self.dv8i and not is_hip() and all(t == 108 for t in tys)
+
+    def xq16_buf(self, dev, st, X, cols):
+        """(buffer, Xq address, Xs address): X [cols] as int16 then a float scale per 32 values (k_xq16). The buffer
+        is a PyTorch allocation on the current stream: keep it until the launch"""
+        import torch
+        buf = torch.empty(2 * cols + 4 * (cols // 32), dtype=torch.uint8, device=torch.device("cuda", dev))
+        self.xq16(dev, st, X, cols, buf.data_ptr(), buf.data_ptr() + 2 * cols)
+        return buf, buf.data_ptr(), buf.data_ptr() + 2 * cols
+
+    @staticmethod
+    def dv8iT_plan(rows, cols):
+        """(code, rows per block) of k_dv8iT / k_dv8imT: k_dv8's split with one row a lane group (a Q8R row's bits do
+        not depend on RW, so each token's row has the bits of its k_dv8i launch)"""
+        code, _ = Kernels.dv8_plan(108, rows, cols)
+        split = code & 15
+        return split + 16, (8 // split) * (32 // min(32, cols // 32))
+
+    def dv8iT(self, dev, st, W, rows, cols, rb, X, T, Y):
+        """T <= 8 tokens (X [T][cols]) through one Q8R matrix on k_dv8iT: each token's row has its k_dv8i bits"""
+        keep, xq, xs = self.xq16_buf(dev, st, X, T * cols)
+        code, rpb = self.dv8iT_plan(rows, cols)
+        self.launch(dev, st, "k_dv8iT", ((rows + rpb - 1) // rpb,), 256,
+                    [("p", W), ("i", rows), ("i", cols), ("l", rb), ("p", xq), ("p", xs), ("p", Y), ("i", code),
+                     ("i", T)])
+
+    def dv8imT(self, dev, st, desc, nm, nblocks, X, T, cols):
+        """k_dv8im for T <= 8 tokens (desc planned with dv8iT_plan, outputs [T][rows])"""
+        keep, xq, xs = self.xq16_buf(dev, st, X, T * cols)
+        self.launch(dev, st, "k_dv8imT", (nblocks,), 256, [("p", desc), ("i", nm), ("p", xq), ("p", xs), ("i", T)])
+
+    def xq16(self, dev, st, X, cols, Xq, Xs):
+        """k_xq16: one token's input (cols floats) to int16 with a float scale per 32 values, for k_dv8i"""
+        self.launch(dev, st, "k_xq16", ((cols // 32 * 32 + 255) // 256,), 256,
+                    [("p", X), ("i", cols), ("p", Xq), ("p", Xs)])
+
+    def dense8i_1(self, dev, st, W, rows, cols, rb, Xq, Xs, Y):
+        """one token through one Q8R matrix on integer products (k_dv8i; the input from xq16): fast mode only"""
+        split, rpb = self.dv8_plan(108, rows, cols)
+        self.launch(dev, st, "k_dv8i", ((rows + rpb - 1) // rpb,), 256,
+                    [("p", W), ("i", rows), ("i", cols), ("l", rb), ("p", Xq), ("p", Xs), ("p", Y), ("i", split)])
 
     def combine_hot(self, dev, st, nsel, K, w, idx, slotmap, hotp, coldsum, out):
         self.launch(dev, st, "k_combine_hot", ((K + 255) // 256,), 256,
@@ -1255,9 +1701,7 @@ class Kernels(object):
                     [("i", ty), ("p", W), ("i", cols), ("l", rb), ("p", sel), ("p", out)])
 
     def deq16(self, dev, st, ty, W, rows, cols, rb, out):
-        n = rows * cols
-        self.launch(dev, st, "k_deq16", ((n + 255) // 256,), 256,
-                    [("i", ty), ("p", W), ("i", rows), ("i", cols), ("l", rb), ("p", out)])
+        self._dequantize(dev, st, "k_deq16", ty, W, rows, cols, rb, out)
 
     def _cublas(self):
         """the cuBLAS library PyTorch loaded (its handle is PyTorch's)"""
@@ -1295,8 +1739,38 @@ class Kernels(object):
         self._chk(r, "cublasGemmEx")
 
     def deq(self, dev, st, ty, W, rows, cols, rb, out):
+        self._dequantize(dev, st, "k_deq", ty, W, rows, cols, rb, out)
+
+    def _cc_major(self, dev):
+        """card dev's compute capability major (0 on HIP)"""
+        cache = self.__dict__.setdefault("_ccm", {})
+        if dev not in cache:
+            v = 0
+            if not is_hip():
+                d, ma = ctypes.c_int(), ctypes.c_int()
+                self.cu.cuDeviceGet(ctypes.byref(d), dev)
+                self.cu.cuDeviceGetAttribute(ctypes.byref(ma), 75, d)
+                v = ma.value
+            cache[dev] = v
+        return cache[dev]
+
+    def _dequantize(self, dev, st, name, ty, W, rows, cols, rb, out):
         n = rows * cols
-        self.launch(dev, st, "k_deq", ((n + 255) // 256,), 256,
+        if ty == 108 and cols % 256 == 0 and rb == cols // 256 * 272:
+            # KINDI_QXG_DEQ_Q8R (1.2 default: vec4 on NVIDIA compute capability 8.x, where its bits were checked
+            # against k_deq16; elsewhere 0; 1: a block a group; 0: the generic k_deq16): the same values. 3080,
+            # Qwen4's Q8R dense matrices: the layer's expansions 509 -> 282 us (the 3090's 512-token read spent 15 ms
+            # in k_deq16)
+            q8r_mode = os.environ.get("KINDI_QXG_DEQ_Q8R") or ("vec4" if self._cc_major(dev) == 8 else "0")
+            if q8r_mode == "vec4" and name == "k_deq16" and W % 4 == 0 and out % 8 == 0:
+                vectors = n // 4
+                self.launch(dev, st, "k_deq16_q8r_vec4", ((vectors + 127) // 128,), 128,
+                            [("p", W), ("p", out), ("l", vectors)])
+                return
+            if q8r_mode in ("1", "vec4"):
+                self.launch(dev, st, name + "_q8r", (n // 256,), 256, [("p", W), ("p", out)])
+                return
+        self.launch(dev, st, name, ((n + 255) // 256,), 256,
                     [("i", ty), ("p", W), ("i", rows), ("i", cols), ("l", rb), ("p", out)])
 
     # ------------------------------------------------------------ tensor-core dense (1-8 tokens, sm_80+)
@@ -1346,7 +1820,7 @@ class Kernels(object):
         if T == 1 and mode != "0" and self.tc_on(dev):
             self.dense_tc(dev, st, ty, W, rows, cols, rb, X, 1, Y)
             return
-        if T == 1 and mode != "0" and self.t1_on(dev):
+        if T == 1 and mode != "0" and self.t1_on(dev) and not (self.dv8_on(ty) and self.dv8_shape_ok(ty, cols)):
             self.dense8T(dev, st, ty, W, rows, cols, rb, X, 1, Y)
             return
         if T == 1 and mode != "0":
@@ -1386,6 +1860,7 @@ class Kernels(object):
 
     # KINDI_QXG_GDN4=1: the prompt's recurrence on k_gdn4 (4 blocks a head, the window's sum order; the gate decides)
     GDN4 = os.environ.get("KINDI_QXG_GDN4", "0") == "1"
+    GDN8 = os.environ.get("KINDI_QXG_GDN8", "0") == "1"
 
     # KINDI_QXG_GDN_MAX: the most tokens one recurrence launch steps through (0 = all). The state S carries over
     # between launches, so the outputs are the same bits. AMD default 128: on the 780M (no CWSR) a 2,003-token scan
@@ -1393,10 +1868,16 @@ class Kernels(object):
     GDN_MAX = int(os.environ.get("KINDI_QXG_GDN_MAX") or (128 if is_hip() else 0))
 
     def gdn(self, dev, st, T, nk, nv, q, k, v, g, beta, S, out):
+        if self.GDN4 and self.GDN8:
+            name, grid, threads = "k_gdn8", (nv, 8), 64
+        elif self.GDN4:
+            name, grid, threads = "k_gdn4", (nv, 4), 128
+        else:
+            name, grid, threads = "k_gdn", (nv,), 128
         step = self.GDN_MAX if self.GDN_MAX > 0 else max(T, 1)
         for t0 in range(0, max(T, 1), step):
             n = min(step, T - t0) if T > 0 else 0
-            self.launch(dev, st, "k_gdn4" if self.GDN4 else "k_gdn", (nv, 4) if self.GDN4 else (nv,), 128,
+            self.launch(dev, st, name, grid, threads,
                         [("i", n), ("i", nk), ("i", nv), ("p", q + 4 * t0 * nk * 128), ("p", k + 4 * t0 * nk * 128),
                          ("p", v + 4 * t0 * nv * 128), ("p", g + 4 * t0 * nv), ("p", beta + 4 * t0 * nv), ("p", S),
                          ("p", out + 4 * t0 * nv * 128)])

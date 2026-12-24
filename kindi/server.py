@@ -16,7 +16,7 @@ from . import cachestats
 from .cache import Cancelled, Runner
 from .constrained import STRUCTURED_TYPES, is_structured
 from .engine import EOS
-from .oai import RequestError
+from .oai import RequestError, parallel_calls
 from .sampling import Sampler
 
 
@@ -207,6 +207,11 @@ class Kindi(object):
             self.variant = "nanbeige"
             self.nanbeige = NanbeigeBackend(man, cfg, log=log)
             self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
+        elif man.get("backend") == "kindi_dense":         # Llama 3.x, Qwen2, Qwen3 (kindi/dense_gen.py)
+            from .dense_gen import DenseBackend
+            self.variant = "dense"
+            self.nanbeige = DenseBackend(man, cfg, log=log)       # (the backend interface of Lightning's)
+            self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
         elif man.get("backend") == "kindi_kq":            # BPE models on the Nanbeige kernels (MiniCPM5, LFM3)
             from .kq_gen import KQBackend
             self.variant = "kq"
@@ -230,6 +235,11 @@ class Kindi(object):
             from .arc.backend import ArcBackend
             self.variant = "arc"
             self.nanbeige = ArcBackend(man, cfg, log=log)         # (the backend interface of Lightning's)
+            self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
+        elif man.get("backend") == "kindi_vulkan":        # Ternary-Bonsai on the Vulkan engine (experimental)
+            from .vk.backend import VulkanBackend
+            self.variant = "vulkan"
+            self.nanbeige = VulkanBackend(man, cfg, log=log)      # (the backend interface of Lightning's)
             self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
         elif man.get("backend") == "kindi_arc_inkling":   # Inkling 2 Mini on the Intel Arc engine (kindi/arc/inkling.py)
             from .arc.inkserve import backend as arc_inkling
@@ -257,15 +267,22 @@ class Kindi(object):
             self.sample = None
         else:
             self.variant = chat.template_variant(pack)      # qwen35 (2B/4B/9B) or bonsai27 (the 27B template)
+            tandem = str(cfg.get("tandem", "off") or "off").strip().lower().replace("_", "-")
             clusters = None
-            cl_path = os.path.join(pack, "head_clusters.npz")
-            if os.path.exists(cl_path):
-                clusters = dict(np.load(cl_path))
+            if tandem == "off":
+                cl_path = os.path.join(pack, "head_clusters.npz")
+                if os.path.exists(cl_path):
+                    clusters = dict(np.load(cl_path))
             from . import lora as _lora
             self.eng = make_engine(pack, ctx=cfg["ctx"], clusters=clusters, log=log,
-                                   lora=_lora.resolve(cfg.get("lora", ""), pack, log=log))
+                                   lora=_lora.resolve(cfg.get("lora", ""), pack, log=log), tandem=tandem,
+                                   cpu_layers=cfg.get("tandem_cpu_layers"), gpu=cfg.get("tandem_gpu"))
             self.tok = Tok(self.eng.vocab, os.path.join(pack, "merges.txt"))
-            self.runner = Runner(self.eng, cfg, self.pack_id, log, progress=self.busy)
+            if tandem != "off":
+                from .tandem import TandemRunner
+                self.runner = TandemRunner(self.eng, log=log, progress=self.busy)
+            else:
+                self.runner = Runner(self.eng, cfg, self.pack_id, log, progress=self.busy)
             self.sample = Sampler(self.eng)
         # The dense and Gemma 4 paths implement constrained sampling. Lightning and Nanbeige
         # still need a token filter in their backend adapters; until then the route refuses
@@ -467,8 +484,8 @@ class Kindi(object):
             # inside a tool call, only tokens that keep the call syntax valid are sampled (as llama.cpp's grammar does)
             grammar=gemma4_tools.CallGrammar([(t.get("function") or t).get("name") for t in tools]) if tools else None
             call_open=self.tok.ids.get(gemma4_tools.CALL_OPEN)
-            parallel=bool(req.get("parallel_tool_calls",False))
-            gst=None
+            parallel=parallel_calls(req)      # several calls unless the client sets false; a repeated call ends the reply
+            gst=None; seen=0; repeated=False
             for n in range(max_new):
                 if cancel is not None and cancel.is_set():
                     finish="stop"; break
@@ -524,8 +541,14 @@ class Kindi(object):
                         gst=grammar.advance(gst,self._g4_text(token))
                         if grammar.done(gst):
                             gst=None
-                            if not parallel:               # one call per reply, as llama.cpp without parallel_tool_calls
+                            if not parallel:               # one call per reply: the client set parallel_tool_calls false
                                 finish="stop"; break
+                            keys=[(c["function"]["name"],c["function"]["arguments"])
+                                  for c in gemma4_tools.split_reply((gemma4_tools.THINK_OPEN+"thought\n" if thinking_open else "")
+                                                                   +"".join(content))[2]]
+                            if len(keys)>seen and len(set(keys))<len(keys):
+                                repeated=True; finish="stop"; break   # a call that repeats an earlier one ends the reply
+                            seen=len(keys)
             self.busy["active"]=False
         except BaseException:
             self.busy["active"]=False
@@ -539,6 +562,13 @@ class Kindi(object):
         raw=(gemma4_tools.THINK_OPEN+"thought\n" if thinking_open else "")+"".join(content)
         reply,reasoning,calls=gemma4_tools.split_reply(raw)
         if not tools and calls: reply,calls=raw.strip(),[]
+        if repeated:                       # the repeat itself is dropped
+            keep,keys=[],set()
+            for c in calls:
+                k=(c["function"]["name"],c["function"]["arguments"])
+                if k not in keys: keys.add(k); keep.append(c)
+            calls=keep
+            self.log("Gemma 4: a call repeated an earlier one; stopped after the calls")
         if tools and not calls and gemma4_tools.CALL_CLOSE in raw:
             self.log("Gemma 4: call markup but no call parsed; the reply starts %r"%raw[:160])
         if calls: finish="tool_calls"
@@ -620,6 +650,8 @@ class Kindi(object):
             m = [n for n, on in (("lookup", int(self.cfg.get("lookup") or 0) > 0),
                                  ("mtp", bool(self.cfg.get("mtp_head")))) if on]
             out.update(enabled=bool(m), method="+".join(m) or None)
+        elif getattr(self.eng, "arm_lookup_enabled", lambda: False)():
+            out.update(enabled=True, method="arm-lookup")
         elif not self.native and hasattr(self.eng, "spec_begin"):
             mode = os.environ.get("KINDI_SPEC", "0")
             if mode not in ("0", "", "off"):
@@ -770,6 +802,9 @@ class Kindi(object):
             if grammar.done(gstate):
                 allowed = np.concatenate([allowed, np.array(EOS, dtype=np.int64)])
         tok = self.sample(nxt, temperature, top_p, top_k, rng, min_p, recent(), allowed=allowed)
+        draft = None
+        if temperature <= 0 and not fast and not pen and grammar is None and hasattr(self.eng, "arm_lookup"):
+            draft = self.eng.arm_lookup(self.runner.tokens)
         try:
             while True:
                 if cancel is not None and cancel.is_set():
@@ -802,7 +837,7 @@ class Kindi(object):
                     self.log("stopped a repeating loop after %d tokens" % len(gen))
                     finish = "length"
                     break
-                nxt = self.runner.step(tok)
+                nxt = draft.step(tok, max_new - len(gen)) if draft else self.runner.step(tok)
                 if loop and st["think"] and not st["forced"]:
                     budget = len(gen)                         # a loop in the thinking: close it now, then answer
                 if st["think"] and budget and len(gen) >= budget and not st["forced"]:
@@ -815,7 +850,7 @@ class Kindi(object):
                         text += piece
                         for item in route(piece):
                             yield item
-                        nxt = self.runner.step(ft)
+                        nxt = draft.step(ft, 1) if draft else self.runner.step(ft)
                 allowed = None
                 if grammar is not None:
                     allowed = grammar.vocab_allowed(gstate, self._grammar_texts)
@@ -824,6 +859,8 @@ class Kindi(object):
                 tok = self._pick(nxt, temperature, top_p, top_k, rng, min_p, recent(), allowed=allowed)
         finally:
             sp = self.eng.spec_end() if hasattr(self.eng, "spec_end") else None
+            if draft:
+                sp = draft.close()
             self.busy["active"] = False
             if hasattr(self.runner, "idle"):
                 self.runner.idle()                            # (KINDI_CKPT_VRAM: checkpoint host copies now)
@@ -993,6 +1030,10 @@ def run_generate(K, req, cancel, prio):
                 t_first = time.time()
             if item[0] == "done":
                 done = True
+                if not parallel_calls(req) and len(item[1].get("tool_calls") or []) > 1:
+                    # parallel_tool_calls false: one call per reply on every engine (Lightning, Inkling and Gemma 4
+                    # also stop writing after it)
+                    item = ("done", dict(item[1], tool_calls=item[1]["tool_calls"][:1]))
                 try:
                     _note_last(item[1], t0, t_first)
                     cachestats.note(K, item[1])

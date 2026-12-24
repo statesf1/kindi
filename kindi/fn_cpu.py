@@ -37,7 +37,12 @@ def lib():
         cache = os.environ.get("KINDI_CPU_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "kindi")
         os.makedirs(cache, exist_ok=True)
         inc = open(os.path.join(HERE, "fncpu.c"), encoding="utf-8").read()
-        tag = hashlib.sha1(("fc1" + VARIANT + grids + inc + "".join(srcs)).encode()).hexdigest()[:12]
+        inc += open(os.path.join(HERE, "avx2_compat.h"), encoding="utf-8").read()
+        # KINDI_CPU_ISA (kindi/cpu.py's tiers, such as avx-only) replaces -march=native, as for the Bonsai CPU engine
+        from .cpu import ISA_BUILDS
+        isa = os.environ.get("KINDI_CPU_ISA", "auto")
+        march = list(ISA_BUILDS[isa]) if isa in ISA_BUILDS else ["-march=native"]
+        tag = hashlib.sha1(("fc1" + VARIANT + grids + inc + "".join(srcs) + " ".join(march)).encode()).hexdigest()[:12]
         so = os.path.join(cache, "fncpu_%s.so" % tag)
         if not os.path.exists(so):
             objs = []
@@ -45,7 +50,7 @@ def lib():
                 c = os.path.join(cache, "%s_%s.c" % (name[:-2], tag))
                 with open(c, "w", encoding="utf-8", newline="") as f:
                     f.write(src)
-                subprocess.check_call(["gcc", "-O3", "-march=native", "-pthread", "-fPIC", "-I", HERE, "-c",
+                subprocess.check_call(["gcc", "-O3"] + march + ["-pthread", "-fPIC", "-I", HERE, "-c",
                                        "-o", c + ".o", c])
                 objs.append(c + ".o")
             subprocess.check_call(["gcc", "-shared", "-pthread", "-o", so + ".tmp"] + objs + ["-lm", "-ldl"])
@@ -316,7 +321,12 @@ class Model(object):
                 for part, r0, n in parts:                  # (kindi.qwen4exp_ref.FUSED: row views of one matrix)
                     t[part] = (ty, [ne[0], n], mm, g.data_start + off + Q.nbytes(ty, r0 * ne[0]))
         a = "qwen4exp"
-        self.nl = kv[a + ".block_count"]
+        # a built-in MTP head (nextn_predict_layers: unsloth's Qwen4-35B-A3B UD files) is layer block_count - 1; this
+        # engine drafts only with a head file, so the built-in head's tensors are left out
+        from kindi.qwen4exp_ref import trunk_layers
+        self.nl = trunk_layers(kv, a)
+        for name in [n for n in t if n.startswith("blk.%d." % self.nl)]:
+            del t[name]
         self.V = t["output.weight"][1][1]
         self.m = L.fm_new(self.nl, int(ctx), self.V, float(kv[a + ".attention.layer_norm_rms_epsilon"]),
                           float(kv[a + ".rope.freq_base"]))
@@ -551,8 +561,11 @@ class Model(object):
             while len(out) < n:
                 if cancel is not None and cancel():
                     return
-                drafts = [self.mtp(Hrows, Hids, q0)]
-                for j in range(1, k):
+                # the verify window [t] + drafts takes positions P..P+kk: at most ctx - 1 - P drafts fit, none at the
+                # last position (a window of t alone, greedy or sampled; the caller's n ends the reply there: "length")
+                room = min(k, self.ctx - 1 - P)
+                drafts = [self.mtp(Hrows, Hids, q0)] if room >= 1 else []
+                for j in range(1, room):
                     if pmin > 0:
                         d, p = self.mtp(None, [drafts[-1]], P + j - 1, prob=True)
                         if p < pmin:

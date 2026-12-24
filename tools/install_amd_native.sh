@@ -5,13 +5,15 @@
 #
 #   bash tools/install_amd_native.sh --model a3b|ornith|qwen38-27b|inkling [--dir DIR] [--port N] [--ctx N] [--gpu K]
 #                                    [--service] [--name kindi-amd-NAME] [--skip-download] [--skip-verify]
-#                                    [--dry-run] [--yes] [--force]
+#                                    [--dry-run] [--yes] [--force] [--no-uv-install]
 #
 # What it does:
 #   1. checks the host: Linux x86-64, an AMD GPU of a supported family with /dev/kfd and a render node this user can
 #      open (the render and video groups), the card memory for the model (VRAM, or GTT on the Radeon 780M), host RAM;
 #   2. a Python 3.12 environment in DIR/venv made with uv: numpy, FastAPI, uvicorn, Jinja2, and PyTorch 2.9.1 for
-#      ROCm 6.4 from PyTorch's ROCm index only (with PyPI as an extra index, uv picks the CUDA build);
+#      ROCm 6.4 from PyTorch's ROCm index only (with PyPI as an extra index, uv picks the CUDA build). Without uv,
+#      it says so and installs uv into ~/.local/bin with Astral's standalone installer, a pinned version whose
+#      installer sha256 is checked (tools/uv_ensure.sh); --no-uv-install stops instead and prints the command;
 #   3. downloads the GGUF (resume, sha256 against the value in this script);
 #   4. kindi convert (the pack manifest; the weights stay in the GGUF), then the gate: kindi verify on the GPU;
 #   5. the server: with --service, a systemd user unit kindi-amd-MODEL.service (kindi serve on 127.0.0.1:--port);
@@ -19,7 +21,7 @@
 # The server listens on 127.0.0.1 only. --dry-run prints the plan and changes nothing.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-MODEL_KEY="" DIR="" PORT="" CTX="" GPUK=0 NAME="" SERVICE=0 DOWNLOAD=1 VERIFY=1 DRY=0 YES=0 FORCE=0
+MODEL_KEY="" DIR="" PORT="" CTX="" GPUK=0 NAME="" SERVICE=0 DOWNLOAD=1 VERIFY=1 DRY=0 YES=0 FORCE=0 UV_INSTALL=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --model) MODEL_KEY=$2; shift 2;;
@@ -34,6 +36,7 @@ while [ $# -gt 0 ]; do
         --dry-run) DRY=1; shift;;
         --yes|-y) YES=1; shift;;
         --force) FORCE=1; shift;;
+        --no-uv-install) UV_INSTALL=0; shift;;
         -h|--help) sed -n "2,/^set -euo/p" "$0" | sed "$ d"; exit 0;;
         *) echo "unknown option: $1" >&2; exit 2;;
     esac
@@ -61,6 +64,7 @@ case "$SVC_NAME" in kindi-amd-*) ;; *) echo "--name must start with kindi-amd- (
 CTX=${CTX:-16384}               # 32K is not yet measured on AMD GPUs
 GGUF=$DIR/model/$(basename "$URL")
 say() { echo "$SVC_NAME: $*"; }
+. "$HERE/tools/unit_env.sh"   # unit_env_add: settings a newer Kindi adds to an existing unit (#112)
 die() { echo "$SVC_NAME: ERROR: $*" >&2; exit 1; }
 run() { if [ $DRY = 1 ]; then echo "  [dry-run] $*"; else "$@"; fi; }
 ask() {
@@ -97,20 +101,20 @@ for dev in /dev/kfd "/dev/dri/$RENDER"; do
 done
 RAM_MB=$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)
 [ "$RAM_MB" -ge $((SIZE / 1048576 + 4096)) ] || say "warning: ${RAM_MB} MiB of RAM available; the model file is read once ($((SIZE / 1000000000)) GB) and about 4 GB more is recommended"
-command -v uv >/dev/null || { [ $DRY = 1 ] && say "[dry-run] uv is missing (https://docs.astral.sh/uv: curl -LsSf https://astral.sh/uv/install.sh | sh)"; } \
-    || die "uv is missing: install it (curl -LsSf https://astral.sh/uv/install.sh | sh), then run this again"
 command -v curl >/dev/null || [ $DRY = 1 ] || die "curl is missing"
 mkdir -p "$DIR/model" 2>/dev/null || true
 FREE_GB=$(df -BG --output=avail "$DIR" 2>/dev/null | tail -1 | tr -dc 0-9)
 [ $DOWNLOAD = 0 ] || [ -f "$GGUF.sha256-ok" ] || [ "${FREE_GB:-0}" -ge $((SIZE / 1000000000 + 8)) ] \
     || die "need about $((SIZE / 1000000000 + 8)) GB free in ${DIR} (the model and PyTorch), have ${FREE_GB:-?} GB"
 
-# ---- 2. the Python environment (uv; PyTorch from its ROCm index only)
+# ---- 2. the Python environment (uv, installed into ~/.local/bin when missing; PyTorch from its ROCm index only)
 VENV=$DIR/venv; PY=$VENV/bin/python
 if [ ! -x "$PY" ] || [ $FORCE = 1 ]; then
-    run uv venv -p 3.12 "$VENV"
-    run uv pip install --python "$PY" numpy fastapi uvicorn jinja2
-    run uv pip install --python "$PY" torch==2.9.1 --index-url https://download.pytorch.org/whl/rocm6.4
+    . "$HERE/tools/uv_ensure.sh"
+    ensure_uv "$SVC_NAME" "$DRY" "$UV_INSTALL" || die "no uv: the Python environment needs it"
+    run "$UV" venv -p 3.12 "$VENV"
+    run "$UV" pip install --python "$PY" numpy fastapi uvicorn jinja2
+    run "$UV" pip install --python "$PY" torch==2.9.1 --index-url https://download.pytorch.org/whl/rocm6.4
 fi
 
 # ---- 3. the model, with its sha256
@@ -135,6 +139,9 @@ fi
 SVC_ENV="KINDI_PACK=$DIR/pack KINDI_STATE_DIR=$DIR/state KINDI_CTX=$CTX KINDI_HOST=127.0.0.1 HIP_VISIBLE_DEVICES=$GPUK"
 SVC_ENV="$SVC_ENV MIOPEN_USER_DB_PATH=$DIR/state/miopen MIOPEN_CUSTOM_CACHE_DIR=$DIR/state/miopen PYTHONUNBUFFERED=1"
 [ "$GFX" != gfx1103 ] || SVC_ENV="$SVC_ENV HSA_OVERRIDE_GFX_VERSION=11.0.2 HSA_ENABLE_SDMA=0"   # the 780M: gfx1102 code
+# the reply limit when a request sets no max_tokens (#112): the server default is 1,024 tokens, which ends a long
+# reasoning reply before its answer; the container profiles of install.sh set 65,536 (the server keeps it within the context)
+SVC_ENV="$SVC_ENV KINDI_MAX_TOKENS=${KINDI_MAX_TOKENS:-65536}"
 say "context: $CTX tokens"
 if [ $VERIFY = 1 ]; then
     say "the gate: kindi verify on the GPU (minutes)"
@@ -143,9 +150,16 @@ fi
 
 # ---- 5. the server (127.0.0.1 only); a systemd user unit only with --service
 CMD="env $SVC_ENV PYTHONPATH=$HERE $PY -m kindi serve --host 127.0.0.1 --port $PORT"
+UNIT=$HOME/.config/systemd/user/$SVC_NAME.service
+if [ -f "$UNIT" ] && [ $FORCE = 0 ]; then
+    # an upgrade over an existing unit: it is left as it is (--force replaces it), except the reply limit, added when
+    # the unit has none (#112; a value set there stays)
+    say "$UNIT exists already; it is left as it is (use --force to replace it)"
+    unit_env_add "$UNIT" KINDI_MAX_TOKENS "${KINDI_MAX_TOKENS:-65536}" "$SVC_NAME"
+    say "done"
+    exit 0
+fi
 if [ $SERVICE = 1 ]; then
-    UNIT=$HOME/.config/systemd/user/$SVC_NAME.service
-    [ ! -f "$UNIT" ] || [ $FORCE = 1 ] || die "$UNIT exists already (use --force to replace it)"
     { command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; } || [ $DRY = 1 ] \
         || die "no systemd user session; start the server yourself: $CMD"
     say "writing $UNIT (127.0.0.1:$PORT)"

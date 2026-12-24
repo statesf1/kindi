@@ -11,6 +11,8 @@
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #include <cpuid.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -23,7 +25,7 @@
    baseline, for CPUs without AVX such as a Nehalem Xeon). kindi/cpu.py builds the tier the host supports and loads that
    library; kc_isa()/kc_isa_name() report which tier was compiled, so a stale cache entry cannot run instructions the CPU
    lacks. A tier sets the compiler flags of the whole engine; the ternary GEMV kernel is picked at run time by CPUID
-   (kc_kernel_name(): avx2, sse41 or scalar), and a build without F16C uses the software fp16 conversion below. Every
+   (kc_kernel_name(): avx512, avx2, avx, sse41, neon or scalar), and a build without F16C uses the software fp16 conversion below. Every
    tier and kernel gives the same tokens, except the opt-in int8 table path (KINDI_CPU_LUT8=1, below), which rounds
    its inputs. */
 
@@ -84,7 +86,7 @@ static inline void wspan(long long n, int* a, int* b){
   if(kc_wn != nt){ span(n, a, b); return; }
   *a = (int)(n * kc_cw[id] / kc_cw[nt]); *b = (int)(n * kc_cw[id + 1] / kc_cw[nt]);
 }
-/* fp16 <-> fp32. With F16C (-march=native on a CPU that has it) the hardware instructions; otherwise our own conversion
+/* fp16 <-> fp32. With F16C (-march=native on a CPU that has it) or on AArch64 the hardware instructions; otherwise our own conversion
    with the same results (IEEE binary16, round to nearest even), so a CPU without F16C builds and gives the same bits. */
 #if defined(__F16C__)
 static inline float h2f(uint16_t h){ return _cvtsh_ss(h); }
@@ -184,6 +186,87 @@ static __attribute__((target("avx2,fma"))) void rows8_avx2(const Mat* A, float* 
     _mm256_storeu_ps(y + rb * 8, acc);
   }
 }
+/* AVX-512 (F and DQ: Skylake-SP, Cascade Lake, Ice Lake, Zen 4 and later): the AVX2 kernel with both column pairs of an
+   iteration in one 512-bit register. Row l takes lanes 2l and 2l + 1: the even lane sums pair p (the AVX2 kernel's s0),
+   the odd lane pair p + 1 (its s1), in the same order, and the two are added before the one fused multiply-add per group,
+   so every token is the same. One 64-bit broadcast loads both code words and one load the 16 table floats of the two
+   pairs. A variable left shift puts each lane's 4-bit code at bits 28..31, so the zero bit (code 8) is the sign bit,
+   which vpmovd2m reads into a mask; that keeps a single shuffle-port uop (vpermps) per 16 lookups, against two for AVX2. */
+static __attribute__((target("avx512f,avx512dq,avx2,fma"))) void rows8_avx512(const Mat* A, float* y, const float* T, int b0, int b1){
+  const int G = A->C / 128;
+  const __m512i sh = _mm512_setr_epi32(28, 28, 24, 24, 20, 20, 16, 16, 12, 12, 8, 8, 4, 4, 0, 0);
+  const __m512i odd = _mm512_setr_epi32(0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8);   /* pair p + 1: table floats 8..15 */
+  const __m512i unz = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+  const uint32_t* P = (const uint32_t*)A->W;
+  for(int rb = b0; rb < b1; ++rb){
+    __m256 acc = _mm256_setzero_ps();
+    for(int g = 0; g < G; ++g){
+      const uint32_t* pw = P + ((size_t)rb * G + g) * 64;
+      const float* pt = T + (size_t)g * 64 * 8;
+      __m512 s = _mm512_setzero_ps();
+      for(int p = 0; p < 64; p += 2){
+        uint64_t w2; memcpy(&w2, pw + p, 8);                         /* word p in the even lanes, word p + 1 in the odd */
+        const __m512i x = _mm512_sllv_epi32(_mm512_set1_epi64((long long)w2), sh);
+        const __mmask16 nz = (__mmask16)~_mm512_movepi32_mask(x);    /* code 8 (both weights zero) adds +0 */
+        const __m512i idx = _mm512_xor_si512(_mm512_srli_epi32(x, 28), odd);
+        s = _mm512_add_ps(s, _mm512_maskz_permutexvar_ps(nz, idx, _mm512_loadu_ps(pt + 8 * p)));
+      }
+      const __m512 u = _mm512_permutexvar_ps(unz, s);               /* s0 in the low 8 lanes, s1 in the high 8 */
+      const __m256 s0 = _mm512_castps512_ps256(u), s1 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(u), 1));
+      acc = _mm256_fmadd_ps(_mm256_add_ps(s0, s1), _mm256_loadu_ps(A->S + ((size_t)rb * G + g) * 8), acc);
+    }
+    _mm256_storeu_ps(y + rb * 8, acc);
+  }
+}
+/* AVX without AVX2 (Sandy Bridge and Ivy Bridge, such as the Xeon E5-4640): 256-bit float operations, but the integer
+   operations are 128-bit and there is no vpermps. vpermilps picks from 4 floats within each 128-bit half. The pair table
+   is symmetric: entry c >= 4 is exactly -entry (7 - c) (x0 + x1 = -(-x0 - x1) and so on; round to nearest is symmetric),
+   so entries 0..3, broadcast to both halves, and a sign flip cover all 8. The per-lane codes come from kc_avx_lut,
+   indexed by one byte of the code word (2 rows): the vpermilps control (the entry in bits 0..1, the sign flip in bit 31)
+   and an all-ones mask that zeroes code 8. The two sums of even and odd pairs and the scalar fmaf per group are those of
+   the SSE4.1 kernel, so every token is the same. */
+static uint32_t kc_avx_lut[256][4] __attribute__((aligned(16)));   /* control lane 2k, 2k + 1; mask lane 2k, 2k + 1 */
+static void kc_avx_lut_init(void){
+  for(int b = 0; b < 256; ++b)
+    for(int j = 0; j < 2; ++j){
+      const uint32_t n = ((uint32_t)b >> (4 * j)) & 15u;
+      kc_avx_lut[b][j] = (n & 4u) ? ((7u - n) & 3u) | 0x80000000u : (n & 3u);   /* t[c] = -t[7 - c] for c >= 4 */
+      kc_avx_lut[b][2 + j] = (n & 8u) ? 0u : 0xffffffffu;
+    }
+}
+static __attribute__((target("avx"))) void rows8_avx(const Mat* A, float* y, const float* T, int b0, int b1){
+  const int G = A->C / 128;
+  const __m256 sgn = _mm256_castsi256_ps(_mm256_set1_epi32((int)0x80000000u));
+  const uint32_t* P = (const uint32_t*)A->W;
+  for(int rb = b0; rb < b1; ++rb){
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for(int g = 0; g < G; ++g){
+      const uint32_t* pw = P + ((size_t)rb * G + g) * 64;
+      const float* pt = T + (size_t)g * 64 * 8;
+      __m256 s0 = _mm256_setzero_ps(), s1 = s0;
+#define KC_AVX(WP, TP, S) do { \
+        const uint8_t* wb_ = (const uint8_t*)(WP); \
+        const __m128i l0 = _mm_load_si128((const __m128i*)kc_avx_lut[wb_[0]]); \
+        const __m128i l1 = _mm_load_si128((const __m128i*)kc_avx_lut[wb_[1]]); \
+        const __m128i l2 = _mm_load_si128((const __m128i*)kc_avx_lut[wb_[2]]); \
+        const __m128i l3 = _mm_load_si128((const __m128i*)kc_avx_lut[wb_[3]]); \
+        const __m256 c = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_castsi128_ps(_mm_unpacklo_epi64(l0, l1))), \
+                                              _mm_castsi128_ps(_mm_unpacklo_epi64(l2, l3)), 1); \
+        const __m256 k = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_castsi128_ps(_mm_unpackhi_epi64(l0, l1))), \
+                                              _mm_castsi128_ps(_mm_unpackhi_epi64(l2, l3)), 1); \
+        const __m256i ci = _mm256_castps_si256(c); \
+        const __m256 v = _mm256_xor_ps(_mm256_permutevar_ps(_mm256_broadcast_ps((const __m128*)(TP)), ci), \
+                                       _mm256_and_ps(c, sgn)); \
+        S = _mm256_add_ps(S, _mm256_and_ps(v, k)); } while(0)
+      for(int p = 0; p < 64; p += 2){ KC_AVX(pw + p, pt + 8 * p, s0); KC_AVX(pw + p + 1, pt + 8 * p + 8, s1); }
+#undef KC_AVX
+      float sum[8]; _mm256_storeu_ps(sum, _mm256_add_ps(s0, s1));
+      const float* S = A->S + ((size_t)rb * G + g) * 8;
+      for(int l = 0; l < 8; ++l) acc[l] = fmaf(sum[l], S[l], acc[l]);
+    }
+    for(int l = 0; l < 8; ++l) y[rb * 8 + l] = acc[l];
+  }
+}
 /* SSE4.1 (128-bit; a Nehalem Xeon has it, not AVX): the same arithmetic as the AVX2 kernel, lane by lane in two halves
    of 4. The table lookup is two pshufb and a blend (the AVX2 kernel's vpermps); the last multiply-add of each group is
    a scalar fmaf, so the fused rounding, and so every token, equals the AVX2 kernel's. */
@@ -217,6 +300,43 @@ static __attribute__((target("sse4.1"))) void rows8_sse41(const Mat* A, float* y
     }
     for(int l = 0; l < 8; ++l) y[rb * 8 + l] = acc[l];
   }
+}
+#endif
+#if defined(__aarch64__)
+#define KC_NEON 1
+/* NEON (every AArch64 CPU, Apple M1 and later): the same arithmetic as the AVX2 kernel in two halves of 4 lanes. The
+   8-float pair table is 32 bytes, so one tbl2 does the lookup: lane code c reads bytes 4c..4c+3, and code 8 reads
+   32..35, past the table, which tbl returns as 0 (the zero weight pair). vfmaq_f32 is the fused multiply-add of the
+   other kernels, so every token is the same. */
+static void rows8_neon(const Mat* A, float* y, const float* T, int b0, int b1){
+  const int G = A->C / 128;
+  const uint32_t* P = (const uint32_t*)A->W;
+  const int32_t shl[4] = {0, -4, -8, -12}, shh[4] = {-16, -20, -24, -28};
+  const int32x4_t lo = vld1q_s32(shl), hi = vld1q_s32(shh);
+  const uint32x4_t m15 = vdupq_n_u32(15), seq = vdupq_n_u32(0x03020100u);
+#define KC_IDX(W, SH) vreinterpretq_u8_u32(vmlaq_n_u32(seq, vandq_u32(vshlq_u32(W, SH), m15), 0x04040404u))
+  for(int rb = b0; rb < b1; ++rb){
+    float32x4_t acc0 = vdupq_n_f32(0.f), acc1 = acc0;
+    for(int g = 0; g < G; ++g){
+      const uint32_t* pw = P + ((size_t)rb * G + g) * 64;
+      const float* pt = T + (size_t)g * 64 * 8;
+      float32x4_t s0a = vdupq_n_f32(0.f), s0b = s0a, s1a = s0a, s1b = s0a;
+      for(int p = 0; p < 64; p += 2){
+        const uint32x4_t w0 = vdupq_n_u32(pw[p]), w1 = vdupq_n_u32(pw[p + 1]);
+        const uint8x16x2_t t0 = vld1q_u8_x2((const uint8_t*)(pt + 8 * p));
+        const uint8x16x2_t t1 = vld1q_u8_x2((const uint8_t*)(pt + 8 * p + 8));
+        s0a = vaddq_f32(s0a, vreinterpretq_f32_u8(vqtbl2q_u8(t0, KC_IDX(w0, lo))));
+        s0b = vaddq_f32(s0b, vreinterpretq_f32_u8(vqtbl2q_u8(t0, KC_IDX(w0, hi))));
+        s1a = vaddq_f32(s1a, vreinterpretq_f32_u8(vqtbl2q_u8(t1, KC_IDX(w1, lo))));
+        s1b = vaddq_f32(s1b, vreinterpretq_f32_u8(vqtbl2q_u8(t1, KC_IDX(w1, hi))));
+      }
+      const float* S = A->S + ((size_t)rb * G + g) * 8;
+      acc0 = vfmaq_f32(acc0, vaddq_f32(s0a, s1a), vld1q_f32(S));
+      acc1 = vfmaq_f32(acc1, vaddq_f32(s0b, s1b), vld1q_f32(S + 4));
+    }
+    vst1q_f32(y + rb * 8, acc0); vst1q_f32(y + rb * 8 + 4, acc1);
+  }
+#undef KC_IDX
 }
 #endif
 /* the same arithmetic lane by lane in plain C (8 lanes, two partial sums, one fused multiply-add per group): equals the
@@ -258,12 +378,40 @@ static const char* kc_kernel = "scalar";
 static void q2_quant(const float* x, int8_t* xq, float* dx, int32_t* xs, int g0, int g1){
   for(int g = g0; g < g1; ++g){
     const float* v = x + (size_t)g * 128;
+#if defined(__aarch64__)
+    /* Four independent maximum chains. Keep the scalar scale calculation and
+       nearbyint's active rounding mode, including halfway cases. */
+    float32x4_t m0 = vdupq_n_f32(0), m1 = m0, m2 = m0, m3 = m0;
+    for(int j = 0; j < 128; j += 16){
+      m0 = vmaxnmq_f32(m0, vabsq_f32(vld1q_f32(v + j)));
+      m1 = vmaxnmq_f32(m1, vabsq_f32(vld1q_f32(v + j + 4)));
+      m2 = vmaxnmq_f32(m2, vabsq_f32(vld1q_f32(v + j + 8)));
+      m3 = vmaxnmq_f32(m3, vabsq_f32(vld1q_f32(v + j + 12)));
+    }
+    const float a = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+    const float id = a > 0.0f ? 127.0f / a : 0.0f;
+    int16x8_t sums = vdupq_n_s16(0);
+    for(int j = 0; j < 128; j += 16){
+      int16x4_t half[4];
+      for(int k = 0; k < 4; ++k){
+        const float32x4_t scaled = vmulq_n_f32(vld1q_f32(v + j + 4*k), id);
+        half[k] = vmovn_s32(vcvtq_s32_f32(vrndiq_f32(scaled)));
+      }
+      const int16x8_t lo = vcombine_s16(half[0], half[1]), hi = vcombine_s16(half[2], half[3]);
+      vst1q_s8(xq + (size_t)g * 128 + j, vcombine_s8(vmovn_s16(lo), vmovn_s16(hi)));
+      /* A directed rounding mode can give 128. Sum before narrowing, as in C. */
+      sums = vaddq_s16(sums, vaddq_s16(lo, hi));
+    }
+    dx[g] = a / 127.0f;
+    xs[g] = vaddlvq_s16(sums);
+#else
     float a = 0.0f;
     for(int j = 0; j < 128; ++j){ const float f = fabsf(v[j]); a = f > a ? f : a; }
     const float d = a / 127.0f, id = a > 0.0f ? 127.0f / a : 0.0f;
     int32_t sum = 0;
     for(int j = 0; j < 128; ++j){ const int q = (int)nearbyintf(v[j] * id); xq[(size_t)g * 128 + j] = (int8_t)q; sum += q; }
     dx[g] = d; xs[g] = sum;
+#endif
   }
 }
 static void rows8_q2_c(const Mat* A, float* y, const int8_t* xq, const float* dx, const int32_t* xs, int b0, int b1){
@@ -335,41 +483,57 @@ static void rows8_q2_sdot(const Mat* A, float* y, const int8_t* xq, const float*
    so a token costs about one sdot per 16 weights against two vector ops in the GEMV. Integer sums are exact and the
    float update per (token, group, row) is the GEMV's, so every token's row equals rows8_q2_* bit for bit. */
 #if defined(__ARM_FEATURE_DOTPROD)
-static void gemm_q2_sdot(const Mat* A, float* Y, int ldY, const int8_t* xq, const float* dx, const int32_t* xs, int M,
-                         int b0, int b1){
+static inline __attribute__((always_inline)) void q2_tile_sdot(
+    const Mat* A, float* Y, int ldY, const int8_t* xq, const float* dx, const int32_t* xs, int rb, int t0, int nt){
   const int G = A->C / 128, C = A->C;
   const uint8x16_t m3 = vdupq_n_u8(3);
-  for(int rb = b0; rb < b1; ++rb){
-    for(int t = 0; t < M; ++t){ vst1q_f32(Y + (size_t)t * ldY + rb * 8, vdupq_n_f32(0.0f)); vst1q_f32(Y + (size_t)t * ldY + rb * 8 + 4, vdupq_n_f32(0.0f)); }
-    const uint8_t* w0 = A->W + (size_t)rb * G * 256;
-    const float* S0 = A->S + (size_t)rb * G * 8;
-    for(int t0 = 0; t0 < M; t0 += 4){
-      const int nt = M - t0 < 4 ? M - t0 : 4;
-      for(int g = 0; g < G; ++g){
-        const uint8_t* w = w0 + (size_t)g * 256;
-        int32x4_t c[4][2];
-        for(int i = 0; i < 4; ++i){ c[i][0] = vdupq_n_s32(0); c[i][1] = c[i][0]; }
-        for(int k = 0; k < 8; ++k){
-          const uint8x16_t p0 = vld1q_u8(w + 32 * k), p1 = vld1q_u8(w + 32 * k + 16);
-          const int8x16_t a0 = vreinterpretq_s8_u8(vandq_u8(p0, m3)), a1 = vreinterpretq_s8_u8(vandq_u8(p1, m3));
-          const int8x16_t b0v = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p0, 2), m3)), b1v = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p1, 2), m3));
-          const int8x16_t e0 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p0, 4), m3)), e1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p1, 4), m3));
-          const int8x16_t f0 = vreinterpretq_s8_u8(vshrq_n_u8(p0, 6)), f1 = vreinterpretq_s8_u8(vshrq_n_u8(p1, 6));
-#define Q2T(i) if(i < nt){             const int8x16_t xv = vld1q_s8(xq + (size_t)(t0 + i) * C + g * 128 + 16 * k);             c[i][0] = vdotq_laneq_s32(c[i][0], a0, xv, 0); c[i][1] = vdotq_laneq_s32(c[i][1], a1, xv, 0);             c[i][0] = vdotq_laneq_s32(c[i][0], b0v, xv, 1); c[i][1] = vdotq_laneq_s32(c[i][1], b1v, xv, 1);             c[i][0] = vdotq_laneq_s32(c[i][0], e0, xv, 2); c[i][1] = vdotq_laneq_s32(c[i][1], e1, xv, 2);             c[i][0] = vdotq_laneq_s32(c[i][0], f0, xv, 3); c[i][1] = vdotq_laneq_s32(c[i][1], f1, xv, 3); }
-          Q2T(0) Q2T(1) Q2T(2) Q2T(3)
-#undef Q2T
-        }
-        const float32x4_t s0 = vld1q_f32(S0 + (size_t)g * 8), s1 = vld1q_f32(S0 + (size_t)g * 8 + 4);
-        for(int i = 0; i < nt; ++i){
-          const int t = t0 + i;
-          const int32x4_t o = vdupq_n_s32(xs[(size_t)t * G + g]);
-          const float32x4_t d = vdupq_n_f32(dx[(size_t)t * G + g]);
-          float* y = Y + (size_t)t * ldY + rb * 8;
-          vst1q_f32(y, vfmaq_f32(vld1q_f32(y), vcvtq_f32_s32(vsubq_s32(c[i][0], o)), vmulq_f32(s0, d)));
-          vst1q_f32(y + 4, vfmaq_f32(vld1q_f32(y + 4), vcvtq_f32_s32(vsubq_s32(c[i][1], o)), vmulq_f32(s1, d)));
-        }
+  const uint8_t* w0 = A->W + (size_t)rb * G * 256;
+  const float* S0 = A->S + (size_t)rb * G * 8;
+  /* Accumulate the 4-token by 8-row tile across groups before writing Y. */
+  float32x4_t acc[4][2] = {0};
+  for(int g = 0; g < G; ++g){
+    const uint8_t* w = w0 + (size_t)g * 256;
+    int32x4_t c[4][2];
+    for(int i = 0; i < 4; ++i){ c[i][0] = vdupq_n_s32(0); c[i][1] = c[i][0]; }
+    for(int k = 0; k < 8; ++k){
+      const uint8x16_t p0 = vld1q_u8(w + 32 * k), p1 = vld1q_u8(w + 32 * k + 16);
+      const int8x16_t a0 = vreinterpretq_s8_u8(vandq_u8(p0, m3)), a1 = vreinterpretq_s8_u8(vandq_u8(p1, m3));
+      const int8x16_t b0v = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p0, 2), m3)), b1v = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p1, 2), m3));
+      const int8x16_t e0 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p0, 4), m3)), e1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(p1, 4), m3));
+      const int8x16_t f0 = vreinterpretq_s8_u8(vshrq_n_u8(p0, 6)), f1 = vreinterpretq_s8_u8(vshrq_n_u8(p1, 6));
+      for(int i = 0; i < nt; ++i){
+        const int8x16_t xv = vld1q_s8(xq + (size_t)(t0 + i) * C + g * 128 + 16 * k);
+        c[i][0] = vdotq_laneq_s32(c[i][0], a0, xv, 0);
+        c[i][1] = vdotq_laneq_s32(c[i][1], a1, xv, 0);
+        c[i][0] = vdotq_laneq_s32(c[i][0], b0v, xv, 1);
+        c[i][1] = vdotq_laneq_s32(c[i][1], b1v, xv, 1);
+        c[i][0] = vdotq_laneq_s32(c[i][0], e0, xv, 2);
+        c[i][1] = vdotq_laneq_s32(c[i][1], e1, xv, 2);
+        c[i][0] = vdotq_laneq_s32(c[i][0], f0, xv, 3);
+        c[i][1] = vdotq_laneq_s32(c[i][1], f1, xv, 3);
       }
     }
+    const float32x4_t s0 = vld1q_f32(S0 + (size_t)g * 8), s1 = vld1q_f32(S0 + (size_t)g * 8 + 4);
+    for(int i = 0; i < nt; ++i){
+      const int t = t0 + i;
+      const int32x4_t o = vdupq_n_s32(xs[(size_t)t * G + g]);
+      const float32x4_t d = vdupq_n_f32(dx[(size_t)t * G + g]);
+      acc[i][0] = vfmaq_f32(acc[i][0], vcvtq_f32_s32(vsubq_s32(c[i][0], o)), vmulq_f32(s0, d));
+      acc[i][1] = vfmaq_f32(acc[i][1], vcvtq_f32_s32(vsubq_s32(c[i][1], o)), vmulq_f32(s1, d));
+    }
+  }
+  for(int i = 0; i < nt; ++i){
+    float* y = Y + (size_t)(t0 + i) * ldY + rb * 8;
+    vst1q_f32(y, acc[i][0]);
+    vst1q_f32(y + 4, acc[i][1]);
+  }
+}
+static void gemm_q2_sdot(const Mat* A, float* Y, int ldY, const int8_t* xq, const float* dx, const int32_t* xs, int M,
+                         int b0, int b1){
+  for(int rb = b0; rb < b1; ++rb){
+    int t = 0;
+    for(; t <= M - 4; t += 4) q2_tile_sdot(A, Y, ldY, xq, dx, xs, rb, t, 4);
+    if(t < M) q2_tile_sdot(A, Y, ldY, xq, dx, xs, rb, t, M - t);
   }
 }
 #endif
@@ -823,24 +987,28 @@ static void q2_pick(const char* want){
 }
 #endif
 /* The GEMV kernel for this CPU, picked at run time whatever tier was compiled (each kernel carries its own target
-   attribute): AVX2 with FMA, else SSE4.1, else plain C. KINDI_CPU_KERNEL=avx2|sse41|scalar picks one, for tests;
-   kc_kernel_name() reports it. All three give the same bits (one fused multiply-add per group). */
+   attribute): AVX-512 (F, DQ), else AVX2 with FMA, else AVX, else SSE4.1, else NEON on AArch64, else plain C.
+   KINDI_CPU_KERNEL=avx512|avx2|avx|sse41|neon|scalar picks one, for tests; kc_kernel_name() reports it. All of them give the
+   same bits (one fused multiply-add per group). */
 #ifdef KC_X86
 /* CPUID and XGETBV directly (not __builtin_cpu_supports, whose __cpu_model needs compiler-rt under clang for MSVC):
    AVX counts only when the OS saves the YMM state */
-static void kc_cpu(int* avx, int* avx2fma, int* sse41){
-  unsigned a = 0, b = 0, c = 0, d = 0;
-  *avx = *avx2fma = *sse41 = 0;
+static void kc_cpu(int* avx, int* avx2fma, int* sse41, int* avx512){
+  unsigned a = 0, b = 0, c = 0, d = 0, xcr0 = 0;
+  *avx = *avx2fma = *sse41 = *avx512 = 0;
   if(!__get_cpuid(1, &a, &b, &c, &d)) return;
   *sse41 = (c >> 19) & 1;
   const int fma = (c >> 12) & 1;
   if(((c >> 27) & 1) && ((c >> 28) & 1)){                          /* OSXSAVE and AVX */
     unsigned lo, hi; __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0)); (void)hi;
     *avx = (lo & 6u) == 6u;                                         /* XMM and YMM state enabled */
+    xcr0 = lo;
   }
   if(*avx && __get_cpuid_max(0, 0) >= 7){
     __cpuid_count(7, 0, a, b, c, d);
     *avx2fma = ((b >> 5) & 1) && fma;
+    /* AVX512F (bit 16) and DQ (bit 17), and the OS saves the opmask and ZMM state (XCR0 bits 5..7) */
+    *avx512 = *avx2fma && ((b >> 16) & 1) && ((b >> 17) & 1) && (xcr0 & 0xe0u) == 0xe0u;
   }
 }
 #endif
@@ -848,22 +1016,29 @@ static void kc_pick_kernel(void){
   const char* want = getenv("KINDI_CPU_KERNEL");
   if(want && !*want) want = NULL;                                     /* set but empty: as if unset */
 #ifdef KC_X86
-  int avx, avx2, sse41;
-  kc_cpu(&avx, &avx2, &sse41);
-  if(avx2 && (!want || !strcmp(want, "avx2"))){ rows8_impl = rows8_avx2; kc_kernel = "avx2"; return; }
+  int avx, avx2, sse41, avx512;
+  kc_cpu(&avx, &avx2, &sse41, &avx512);
+  if(avx512 && (!want || !strcmp(want, "avx512"))){ rows8_impl = rows8_avx512; kc_kernel = "avx512"; return; }
+  if(avx2 && (!want || !strcmp(want, "avx2") || !strcmp(want, "avx512"))){ rows8_impl = rows8_avx2; kc_kernel = "avx2"; return; }
+  if(avx && (!want || !strcmp(want, "avx") || !strcmp(want, "avx2") || !strcmp(want, "avx512"))){ kc_avx_lut_init(); rows8_impl = rows8_avx; kc_kernel = "avx"; return; }
   /* SSE4.1 only on a CPU that also has AVX (Sandy Bridge and later): on a Nehalem Xeon W3503 the SSE kernel took 1,129 s
      against 760 s for plain C on the same 3 prompts (pshufb and blendv are slow there), and on an AVX2 Xeon D-1541 (SSE forced) 30.6 s
      against 57 s. KINDI_CPU_KERNEL=sse41 forces it anyway. */
-  if(sse41 && (want ? (!strcmp(want, "sse41") || !strcmp(want, "avx2")) : avx)){ rows8_impl = rows8_sse41; kc_kernel = "sse41"; return; }
+  if(sse41 && (want ? (!strcmp(want, "sse41") || !strcmp(want, "avx2") || !strcmp(want, "avx512")) : avx)){ rows8_impl = rows8_sse41; kc_kernel = "sse41"; return; }
 #endif
 #ifdef KC_Q2
   q2_pick(want);
   return;
 #endif
+#ifdef KC_NEON
+  if(!want || !strcmp(want, "neon")){ rows8_impl = rows8_neon; kc_kernel = "neon"; return; }
+#endif
   rows8_impl = rows8_scalar; kc_kernel = "scalar";
 }
 static void rows8(const Mat* A, float* y, const float* T, int b0, int b1){ rows8_impl(A, y, T, b0, b1); }
 KC_API const char* kc_kernel_name(void){ return kc_kernel; }
+/* the AVX2 kernels (prompt and attention fast paths) also run on a CPU whose GEMV kernel is the AVX-512 one */
+static int kc_avx2_class(void){ return !strcmp(kc_kernel, "avx2") || !strcmp(kc_kernel, "avx512"); }
 
 /* ------------------------------------------------------------------------------------------- LUT8 (1.0 R1, default with AVX2)
    A table-lookup GEMV with int8 tables (KINDI_CPU_LUT8=1; AVX2; not the output head, which stays exact). Per group of
@@ -878,7 +1053,7 @@ static int lut8_enabled(void){
   /* opt-in (KINDI_CPU_LUT8=1): 1.38x / 1.54x write on Bonsai 2B / 4B (Xeon D-1541), but kindi verify is not stable
      with it: with batched prompt reading the 4B misses at a 0.045 gap, with 32-column scales both packs miss (teacher-
      forced top-1 vs the exact kernel: 99.0% on 2B and 4B, every position with an exact gap over 0.1 agrees) */
-  if(lut8_on < 0){ const char* e = getenv("KINDI_CPU_LUT8"); lut8_on = (e && !strcmp(e, "1") && !strcmp(kc_kernel, "avx2")) ? 1 : 0; }
+  if(lut8_on < 0){ const char* e = getenv("KINDI_CPU_LUT8"); lut8_on = (e && !strcmp(e, "1") && kc_avx2_class()) ? 1 : 0; }
   return lut8_on;
 }
 /* groups [g0, g1): int8 tables (16 bytes a pair) at Tb, the input scale of each group at Sx */
@@ -1127,7 +1302,8 @@ static inline void delta_rule(float* Mh, const float* ks, const float* qs, const
                               float* o){
 #if defined(__aarch64__)
   if(!(HK & 15) && HK <= 128){
-    float dd[128];
+    /* Each column has an independent update. Consume its correction while
+       the 16-column state stripe is still hot and the dot products are live. */
     for(int j0 = 0; j0 < HK; j0 += 16){
       float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
       for(int i = 0; i < HK; ++i){
@@ -1136,13 +1312,10 @@ static inline void delta_rule(float* Mh, const float* ks, const float* qs, const
         s0 = vfmaq_n_f32(s0, vmulq_n_f32(vld1q_f32(mr), e), ki); s1 = vfmaq_n_f32(s1, vmulq_n_f32(vld1q_f32(mr + 4), e), ki);
         s2 = vfmaq_n_f32(s2, vmulq_n_f32(vld1q_f32(mr + 8), e), ki); s3 = vfmaq_n_f32(s3, vmulq_n_f32(vld1q_f32(mr + 12), e), ki);
       }
-      vst1q_f32(dd + j0, vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0), s0), beta));
-      vst1q_f32(dd + j0 + 4, vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0 + 4), s1), beta));
-      vst1q_f32(dd + j0 + 8, vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0 + 8), s2), beta));
-      vst1q_f32(dd + j0 + 12, vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0 + 12), s3), beta));
-    }
-    for(int j0 = 0; j0 < HK; j0 += 16){
-      const float32x4_t d0 = vld1q_f32(dd + j0), d1 = vld1q_f32(dd + j0 + 4), d2 = vld1q_f32(dd + j0 + 8), d3 = vld1q_f32(dd + j0 + 12);
+      const float32x4_t d0 = vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0), s0), beta);
+      const float32x4_t d1 = vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0 + 4), s1), beta);
+      const float32x4_t d2 = vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0 + 8), s2), beta);
+      const float32x4_t d3 = vmulq_n_f32(vsubq_f32(vld1q_f32(v + j0 + 12), s3), beta);
       float32x4_t o0 = vdupq_n_f32(0.0f), o1 = o0, o2 = o0, o3 = o0;
       for(int i = 0; i < HK; ++i){
         float* mr = Mh + (size_t)i * HK + j0;
@@ -1250,29 +1423,32 @@ static void gdn(Model* m, Layer* L, int add){
 }
 
 /* attention input stage: q/k norms, rotary, this position's K and V into the cache (fp16); q in m->qr */
-static void attn_pre(Model* m, Layer* L, int pos){
+static inline void attn_pre_head(const Model* m, Layer* L, int pos, int r, const float* qn, const float* kr,
+                                 const float* vv, float* qr, float* kro){
   const int NH = m->NH, NKV = m->NHKV, HD = m->HD, rh = m->rope_half;
   const float* cs = m->cos_t + (size_t)pos * rh;
   const float* sn = m->sin_t + (size_t)pos * rh;
-  #pragma omp for schedule(static)
-  for(int r = 0; r < NH + NKV; ++r){
-    float tmp[512];
-    float* dst;
-    if(r < NH){ rms_rows(m->qn + (size_t)r * 2 * HD, L->q_norm, tmp, 1, HD); dst = m->qr + (size_t)r * HD; }
-    else { rms_rows(m->kr + (size_t)(r - NH) * HD, L->k_norm, tmp, 1, HD); dst = m->kro + (size_t)(r - NH) * HD; }
-    for(int j = 0; j < rh; ++j){
-      const float a = tmp[j], b = tmp[j + rh];
-      dst[j] = a * cs[j] - b * sn[j];
-      dst[j + rh] = a * sn[j] + b * cs[j];
-    }
-    for(int j = 2 * rh; j < HD; ++j) dst[j] = tmp[j];
-    if(r >= NH){
-      const int kv = r - NH;
-      uint16_t* K = L->Kc + ((size_t)pos * NKV + kv) * HD;
-      uint16_t* V = L->Vc + ((size_t)pos * NKV + kv) * HD;
-      for(int j = 0; j < HD; ++j){ K[j] = f2h(dst[j]); V[j] = f2h(m->vv[(size_t)kv * HD + j]); }
-    }
+  float tmp[512];
+  float* dst;
+  if(r < NH){ rms_rows(qn + (size_t)r * 2 * HD, L->q_norm, tmp, 1, HD); dst = qr + (size_t)r * HD; }
+  else { rms_rows(kr + (size_t)(r - NH) * HD, L->k_norm, tmp, 1, HD); dst = kro ? kro + (size_t)(r - NH) * HD : tmp; }
+  for(int j = 0; j < rh; ++j){
+    const float a = tmp[j], b = tmp[j + rh];
+    dst[j] = a * cs[j] - b * sn[j];
+    dst[j + rh] = a * sn[j] + b * cs[j];
   }
+  for(int j = 2 * rh; j < HD; ++j) dst[j] = tmp[j];
+  if(r >= NH){
+    const int kv = r - NH;
+    uint16_t* K = L->Kc + ((size_t)pos * NKV + kv) * HD;
+    uint16_t* V = L->Vc + ((size_t)pos * NKV + kv) * HD;
+    for(int j = 0; j < HD; ++j){ K[j] = f2h(dst[j]); V[j] = f2h(vv[(size_t)kv * HD + j]); }
+  }
+}
+static void attn_pre(Model* m, Layer* L, int pos){
+  #pragma omp for schedule(static)
+  for(int r = 0; r < m->NH + m->NHKV; ++r)
+    attn_pre_head(m, L, pos, r, m->qn, m->kr, m->vv, m->qr, m->kro);
 }
 #if defined(__aarch64__)
 static float* kc_part; static size_t kc_part_n;     /* per-thread partial attention outputs (AArch64 V pass) */
@@ -1286,6 +1462,14 @@ static void attn(Model* m, Layer* L, int pos, int add){
   }
   attn_pre(m, L, pos);
   /* scores sc[head][t] */
+#ifdef KC_NEON
+  /* the 4 query heads of a group in the NEON lanes: each lane is its own dot product in the scalar order (multiply,
+     then add, j = 0..HD-1), so the scores are the scalar ones bit for bit. qT: the queries, 4 heads interleaved per j */
+  const int g4 = (G % 4 == 0) ? G : 0;
+  float qT[g4 ? NH * HD : 1];
+  for(int h = 0; h < (g4 ? NH : 0); ++h)
+    for(int j = 0; j < HD; ++j) qT[((h / 4) * HD + j) * 4 + (h & 3)] = m->qr[(size_t)h * HD + j];
+#endif
   #pragma omp for schedule(static)
   for(int t = 0; t < n; ++t){
     for(int kv = 0; kv < NKV; ++kv){
@@ -1312,7 +1496,17 @@ static void attn(Model* m, Layer* L, int pos, int add){
 #endif
       float kf[512];
       for(int j = 0; j < HD; ++j) kf[j] = h2f(K[j]);
-      for(int g = 0; g < G; ++g){
+      int g0 = 0;
+#ifdef KC_NEON
+      for(; g0 < g4; g0 += 4){
+        const float* qb = qT + (size_t)((kv * G + g0) / 4) * HD * 4;
+        float32x4_t a = vdupq_n_f32(0.f);
+        for(int j = 0; j < HD; ++j) a = vaddq_f32(a, vmulq_n_f32(vld1q_f32(qb + 4 * j), kf[j]));
+        float out[4]; vst1q_f32(out, vmulq_n_f32(a, 0.0625f));
+        for(int l = 0; l < 4; ++l) m->sc[(size_t)(kv * G + g0 + l) * m->ctx + t] = out[l];
+      }
+#endif
+      for(int g = g0; g < G; ++g){
         const float* q = m->qr + (size_t)(kv * G + g) * HD;
         float a = 0.f;
         for(int j = 0; j < HD; ++j) a += kf[j] * q[j];
@@ -1327,8 +1521,8 @@ static void attn(Model* m, Layer* L, int pos, int add){
     float mx = -1e30f;
     for(int t = 0; t < n; ++t) mx = fmaxf(mx, s[t]);
     float tot = 0.f;
-    for(int t = 0; t < n; ++t) tot += expf(s[t] - mx);
-    for(int t = 0; t < n; ++t) s[t] = expf(s[t] - mx) / tot;
+    for(int t = 0; t < n; ++t){ s[t] = expf(s[t] - mx); tot += s[t]; }
+    for(int t = 0; t < n; ++t) s[t] /= tot;
   }
   /* weighted V, gated; parallel over (head, 32-dim slice) */
 #if defined(__aarch64__)
@@ -1504,16 +1698,20 @@ static void fold1(const Model* m, const float* v, const float* sg, float* out, i
 }
 static void pf_gdn_all(Model* m, Layer* L, int nt, const PfView* v){
   const int D = m->D, NV = m->NV, NK = m->NK, HK = m->HK, CC = m->CONV_CH;
+  /* Reuse a head's two weight rows for a short run of consecutive tokens. */
   #pragma omp for schedule(static)
-  for(int u = 0; u < nt * NV; ++u){
-    const int t = u / NV, h = u % NV;
-    const float* xn = PFV(v, t, B_XN);
-    float ab = 0.f, aa = 0.f;
-    gate_dots(L->beta_w + (size_t)h * D, L->alpha_w + (size_t)h * D, xn, D, &ab, &aa);
-    PFV(v, t, B_GB)[h] = sigm(ab);
-    const float a = aa + L->dt_b[h];
-    const float sp = (a > 20.0f) ? a : log1pf(expf(fminf(a, 20.0f)));
-    PFV(v, t, B_GG)[h] = sp * L->ssm_a[h];
+  for(int u = 0; u < ((nt + 7) / 8) * NV; ++u){
+    const int t0 = (u / NV) * 8, h = u % NV;
+    const float* bw = L->beta_w + (size_t)h * D;
+    const float* aw = L->alpha_w + (size_t)h * D;
+    for(int t = t0; t < nt && t < t0 + 8; ++t){
+      float ab = 0.f, aa = 0.f;
+      gate_dots(bw, aw, PFV(v, t, B_XN), D, &ab, &aa);
+      PFV(v, t, B_GB)[h] = sigm(ab);
+      const float a = aa + L->dt_b[h];
+      const float sp = (a > 20.0f) ? a : log1pf(expf(fminf(a, 20.0f)));
+      PFV(v, t, B_GG)[h] = sp * L->ssm_a[h];
+    }
   }
   /* the causal conv in blocks of 64 channels, tokens inside: each token's 64 channels are one contiguous run (one
      channel at a time over the tokens read a column at the projection's row stride: 1.8x slower on an RK3588) */
@@ -1557,10 +1755,9 @@ static void pf_gdn_all(Model* m, Layer* L, int nt, const PfView* v){
   for(int t = 0; t < nt; ++t){
     const float *zv = PFV(v, t, B_ZV), *on = PFV(v, t, B_OUTN);
     float* mm = PFV(v, t, B_M);
-    for(int e = 0; e < NV * HK; ++e){
-      int src = e;
-      if(rep > 1){ const int hd = e % HK, grp = e / HK; src = hd + HK * (grp / rep + NK * (grp % rep)); }
-      mm[e] = silu(zv[src]) * on[src];
+    for(int g = 0; g < NV; ++g){
+      const int src = HK * (g / rep + NK * (g % rep));
+      for(int j = 0; j < HK; ++j) mm[g * HK + j] = silu(zv[src + j]) * on[src + j];
     }
     fold1(m, mm, m->sV, PFV(v, t, B_XP), NV * HK);
   }
@@ -1836,7 +2033,7 @@ static void prefill_gemm(Model* m, int n, const Mat* const* A, float* const* con
       base += U;
       for(int rb = u0; rb < u1; ++rb){
 #ifdef KC_X86
-        if(!strcmp(kc_kernel, "avx2")) pf_rows16_avx2(A[i], rb, nt, pf_q16, pf_xs, C, outs[i]);
+        if(kc_avx2_class()) pf_rows16_avx2(A[i], rb, nt, pf_q16, pf_xs, C, outs[i]);
         else
 #endif
         pf_rows16_scalar(A[i], rb, nt, pf_q16, pf_xs, C, outs[i]);
@@ -1869,7 +2066,7 @@ static void prefill_gemm(Model* m, int n, const Mat* const* A, float* const* con
     base += U;
     for(int rb = u0; rb < u1; ++rb){
 #ifdef KC_X86
-      if(!strcmp(kc_kernel, "avx2")){
+      if(kc_avx2_class()){
         if(pf_kern) pf_lanes_avx2(A[i], rb, nt, pf_q, pf_xs, pf_xsum, C, outs[i]);
         else pf_rows_avx2(A[i], rb, nt, pf_q, pf_xs, pf_xsum, C, outs[i], 0);
       }
@@ -1911,20 +2108,24 @@ static void pf_embed_all(Model* m, const int* toks, int nt){
     }
   }
 }
-static void pf_rmsfold_all(Model* m, const float* w, int add, int nt){
+/* One token owns its own scratch row. Keep the scalar reduction order of rmsfold. */
+static inline void pf_norm_row(const Model* m, const float* w, int add, float* h, const float* y, float* xn, float* xp){
   const int D = m->D;
+  double acc = 0.0;
+  for(int e = 0; e < D; ++e){
+    const float xf = add ? h[e] + y[e] : h[e];
+    h[e] = xf;
+    acc += (double)xf * (double)xf;
+  }
+  const float sc = 1.0f / sqrtf((float)(acc / D) + 1e-6f);
+  for(int e = 0; e < D; ++e) xn[e] = (h[e] * sc) * w[e];
+  fold1(m, xn, m->sD, xp, D);
+}
+static void pf_rmsfold_all(Model* m, const float* w, int add, int nt){
   #pragma omp for schedule(static)
   for(int t = 0; t < nt; ++t){
     float *h = PFB(t, B_H), *y = PFB(t, B_Y), *xn = PFB(t, B_XN);
-    double acc = 0.0;
-    for(int e = 0; e < D; ++e){
-      const float xf = add ? h[e] + y[e] : h[e];
-      h[e] = xf;
-      acc += (double)xf * (double)xf;
-    }
-    const float sc = 1.0f / sqrtf((float)(acc / D) + 1e-6f);
-    for(int e = 0; e < D; ++e) xn[e] = (h[e] * sc) * w[e];
-    fold1(m, xn, m->sD, PFB(t, B_XP), D);
+    pf_norm_row(m, w, add, h, y, xn, PFB(t, B_XP));
   }
 }
 static void pf_ffn_b_all(Model* m, int nt){
@@ -2068,7 +2269,7 @@ KC_API int kc_prefill_b(Model* m, int nt, const int* toks, int pos){
   }
   const size_t W = pf_off[3] - pf_off[2];      /* the widest input (xp) */
   if(pf_i8 < 0){ const char* e = getenv("KINDI_CPU_PREFILL_I8"); pf_i8 = !(e && !strcmp(e, "0")); }
-  if(pf_attn_fast < 0){ const char* e = getenv("KINDI_CPU_PREFILL_ATTN"); pf_attn_fast = !(e && !strcmp(e, "exact")) && !strcmp(kc_kernel, "avx2"); }
+  if(pf_attn_fast < 0){ const char* e = getenv("KINDI_CPU_PREFILL_ATTN"); pf_attn_fast = !(e && !strcmp(e, "exact")) && kc_avx2_class(); }
   if(pf_kern < 0){ const char* e = getenv("KINDI_CPU_PREFILL_KERNEL"); pf_kern = !(e && !strcmp(e, "rows")); }
   if(pf_q16cap < (size_t)nt * W){
     free(pf_q16); pf_q16cap = (size_t)nt * W;
@@ -2215,6 +2416,8 @@ KC_API int kc_gemv(Model* m, const Mat* A, const float* x, float* y){
 /* Optional NPU GEMM (kindi/kcpu_npu.c npu_gemm, set by the loader): 0 when it handled the matrix */
 typedef int (*kc_npu_fn)(int id, const float* X, int M, float* Y, int ldY);
 static kc_npu_fn kc_npu_gemm;
+/* Verification must use the decode arithmetic even after an NPU prefill. */
+static int pf_verify;
 KC_API void kc_set_npu(void* fn){ kc_npu_gemm = (kc_npu_fn)fn; }
 /* Optional NPU attention for prompt chunks (kcpu_npu.c npu_attn): 0 when it filled ATT */
 typedef int (*kc_npu_attn_fn)(int layer, int nlayers, const uint16_t* Kc, const uint16_t* Vc, int NKV, int HD, int NH,
@@ -2227,7 +2430,7 @@ KC_API void kc_set_npu_attn(void* fn){ kc_npu_attn = (kc_npu_attn_fn)fn; }
 static int8_t* kc_gq; static size_t kc_gq_n;
 KC_API int kc_gemm(Model* m, const Mat* A, const float* X, int M, float* Y){
   if(!m || !A || !X || !Y || M <= 0) return -1;
-  if(A->npu && kc_npu_gemm && !kc_npu_gemm(A->npu - 1, X, M, Y, A->R)) return 0;
+  if(!pf_verify && A->npu && kc_npu_gemm && !kc_npu_gemm(A->npu - 1, X, M, Y, A->R)) return 0;
   const int C = A->C, G = C / 128;
   const size_t need = (size_t)M * C + (size_t)M * G * 8 + 64;
   if(kc_gq_n < need){ free(kc_gq); kc_gq = (int8_t*)malloc(need); kc_gq_n = need; if(!kc_gq) return -2; }
@@ -2409,19 +2612,14 @@ KC_API int kc_prefill(Model* m, const int* toks, int M, int pos0, int head){
   for(int il = 0; il < m->NL; ++il){
     Layer* L = m->L + il;
     /* input norm per token -> XN, XP (folded); H updated with the previous block's output */
-    #pragma omp parallel
+    #pragma omp parallel for schedule(static)
     for(int t = 0; t < M; ++t){
-      #pragma omp single
-      { m->h = H + (size_t)t * D; m->y = Y + (size_t)t * D; }
-      rmsfold(m, L->attn_norm, il > 0);
-      #pragma omp for schedule(static) nowait
-      for(int e = 0; e < D; ++e) XN[(size_t)t * D + e] = m->xn[e];
-      #pragma omp for schedule(static)
-      for(int e = 0; e < D; ++e) XP[(size_t)t * D + e] = m->xp[e];
+      const size_t off = (size_t)t * D;
+      pf_norm_row(m, L->attn_norm, il > 0, H + off, Y + off, XN + off, XP + off);
     }
     TS(2);
     /* GDN layers with every matrix on the NPU: two half-chunks overlapped (opt-in KINDI_PF_PIPE=1, see above) */
-    if(!L->is_attn && pf_pipe_on && kc_npu_gemm && M >= 64 && L->qkv.npu && L->gate.npu && L->ssm_out.npu && L->ffg.npu &&
+    if(!pf_verify && !L->is_attn && pf_pipe_on && kc_npu_gemm && M >= 64 && L->qkv.npu && L->gate.npu && L->ssm_out.npu && L->ffg.npu &&
        L->ffu.npu && L->ffd.npu){
       const int r = pf_gdn_layer_pipe(m, L, M, H, Y, XN, XP, A1, A2);
       if(r){ m->h = h0; m->y = y0; return r; }
@@ -2436,26 +2634,23 @@ KC_API int kc_prefill(Model* m, const int* toks, int M, int pos0, int head){
     if(rc){ m->h = h0; m->y = y0; return -4; }
     /* attention on the NPU: q/k norms, rotary and the K/V cache per token, then QK^T, softmax and PV for the whole
        chunk (QR in F2, the weighted values in XP), then the output gate and the fold per token */
-    if(L->is_attn && kc_npu_attn && NFF >= AH){
+    if(!pf_verify && L->is_attn && kc_npu_attn && NFF >= AH){
       float *QR = F2, *ATT = XP;
-      #pragma omp parallel
+      #pragma omp parallel for schedule(static)
       for(int t = 0; t < M; ++t){
-        #pragma omp single
-        { pf_rows(m->qn, A1 + (size_t)t * L->q.R, L->q.R); pf_rows(m->kr, A2 + (size_t)t * L->k.R, L->k.R); pf_rows(m->vv, A3 + (size_t)t * L->v.R, L->v.R); }
-        attn_pre(m, L, pos0 + t);
-        #pragma omp for schedule(static)
-        for(int e = 0; e < AH; ++e) QR[(size_t)t * AH + e] = m->qr[e];
+        for(int r = 0; r < m->NH + m->NHKV; ++r)
+          attn_pre_head(m, L, pos0 + t, r, A1 + (size_t)t * L->q.R, A2 + (size_t)t * L->k.R,
+                        A3 + (size_t)t * L->v.R, QR + (size_t)t * AH, NULL);
       }
       if(!kc_npu_attn(il, m->NL, L->Kc, L->Vc, m->NHKV, m->HD, m->NH, m->ctx, QR, M, pos0, ATT)){
         const int HD = m->HD;
-        #pragma omp parallel
+        #pragma omp parallel for schedule(static)
         for(int t = 0; t < M; ++t){
-          #pragma omp for schedule(static)
-          for(int e = 0; e < AH; ++e)
-            m->att[e] = ATT[(size_t)t * AH + e] * sigm(A1[(size_t)t * L->q.R + (size_t)(e / HD) * 2 * HD + HD + e % HD]);
-          fold(m, m->att, m->sA, m->xp, AH);
-          #pragma omp for schedule(static)
-          for(int e = 0; e < AH; ++e) XQ[(size_t)t * XW + e] = m->xp[e];
+          float* att = ATT + (size_t)t * AH;
+          const float* q = A1 + (size_t)t * L->q.R;
+          for(int h = 0; h < m->NH; ++h)
+            for(int j = 0; j < HD; ++j) att[h * HD + j] *= sigm(q[(2 * h + 1) * HD + j]);
+          fold1(m, att, m->sA, XQ + (size_t)t * XW, AH);
         }
         goto mixer_done;
       }
@@ -2497,36 +2692,29 @@ KC_API int kc_prefill(Model* m, const int* toks, int M, int pos0, int head){
       if(pf_mm(m, O, XQ, M, Y)){ m->h = h0; m->y = y0; return -4; }
     }
     /* FFN: norm per token, gate and up batched, SiLU product and fold per token, down batched */
-    #pragma omp parallel
+    #pragma omp parallel for schedule(static)
     for(int t = 0; t < M; ++t){
-      #pragma omp single
-      { m->h = H + (size_t)t * D; m->y = Y + (size_t)t * D; }
-      rmsfold(m, L->post_norm, 1);
-      #pragma omp for schedule(static)
-      for(int e = 0; e < D; ++e) XP[(size_t)t * D + e] = m->xp[e];
+      const size_t off = (size_t)t * D;
+      pf_norm_row(m, L->post_norm, 1, H + off, Y + off, XN + off, XP + off);
     }
     TS(2);
     if(pf_mm(m, &L->ffg, XP, M, XQ) || pf_mm(m, &L->ffu, XP, M, F2)){ m->h = h0; m->y = y0; return -4; }
-    #pragma omp parallel
+    #pragma omp parallel for schedule(static)
     for(int t = 0; t < M; ++t){
-      #pragma omp for schedule(static)
-      for(int eb = 0; eb < (NFF + 255) / 256; ++eb)
-        silu_mul(m->m, XQ + (size_t)t * NFF, F2 + (size_t)t * NFF, eb * 256, eb * 256 + 256 < NFF ? eb * 256 + 256 : NFF);
-      fold(m, m->m, m->sF, m->xp, NFF);
-      #pragma omp for schedule(static)
-      for(int e = 0; e < NFF; ++e) XP[(size_t)t * NFF + e] = m->xp[e];
+      const size_t off = (size_t)t * NFF;
+      float* gate = XQ + off;
+      silu_mul(gate, gate, F2 + off, 0, NFF);
+      fold1(m, gate, m->sF, XP + off, NFF);
     }
     TS(5);
     if(pf_mm(m, &L->ffd, XP, M, Y)){ m->h = h0; m->y = y0; return -4; }
   }
   if(pf_all){                    /* every token's logits (the token gate): out_norm per token, the head batched */
-    #pragma omp parallel
+    #pragma omp parallel for schedule(static)
     for(int t = 0; t < M; ++t){
-      #pragma omp single
-      { m->h = H + (size_t)t * D; m->y = Y + (size_t)t * D; }
-      rmsfold(m, m->out_norm, 1);
-      #pragma omp for schedule(static)
-      for(int e = 0; e < D; ++e){ XP[(size_t)t * D + e] = m->xp[e]; Y[(size_t)t * D + e] = 0.0f; }   /* h has y now */
+      const size_t off = (size_t)t * D;
+      pf_norm_row(m, m->out_norm, 1, H + off, Y + off, XN + off, XP + off);
+      memset(Y + off, 0, (size_t)D * sizeof(float));  /* h has y now */
     }
     if(pf_mm(m, &m->head, XP, M, pf_all)){ m->h = h0; m->y = y0; return -4; }
   }
@@ -2555,6 +2743,16 @@ KC_API int kc_prefill_all(Model* m, const int* toks, int M, int pos0, float* log
   pf_all = NULL;
   return r;
 }
+/* The batched head already produced every row. Skip the extra final GEMV. */
+KC_API int kc_verify(Model* m, const int* toks, int M, int pos0, float* logits){
+  pf_verify = 1;
+  pf_all = logits;
+  const int r = kc_prefill(m, toks, M, pos0, 0);
+  pf_all = NULL;
+  pf_verify = 0;
+  return r;
+}
+
 #endif
 
 KC_API int kc_head(Model* m){

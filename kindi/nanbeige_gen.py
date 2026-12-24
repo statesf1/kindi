@@ -39,6 +39,24 @@ def _value(v, typ):
     return v
 
 
+def _function_header(body, types):
+    """a call body whose "<function=" the model left out (<tool_call>NAME> and then the parameters; Qwen4 at sampling
+    temperatures, kbench 12-19), rewritten to the standard form. Only one of the request's own tools counts. Without
+    any <parameter=...>, the tool's own parameter names written as elements (<KEY>value</KEY>) are the parameters,
+    and the closing </NAME> goes."""
+    m = re.match(r"([A-Za-z_][\w.-]*)>(.*)$", body, re.S)
+    if not m or m.group(1) not in types:
+        return body
+    name, inner = m.group(1), m.group(2)
+    if "<parameter=" not in inner:
+        for k in types[name]:
+            if k:
+                inner = re.sub(r"<%s>\n?(.*?)\n?</%s>" % (re.escape(k), re.escape(k)),
+                               lambda h, k=k: "<parameter=%s>\n%s\n</parameter>" % (k, h.group(1)), inner, flags=re.S)
+        inner = re.sub(r"\s*</%s>\s*$" % re.escape(name), "", inner)
+    return "<function=%s>%s" % (name, inner)
+
+
 def parse_calls(text, tools):
     """tool calls after the answer: <function=name><parameter=k>v</parameter></function>, or the JSON form"""
     types, required = {}, {}
@@ -54,6 +72,7 @@ def parse_calls(text, tools):
     # "<function=write>path=... </function>"); such quotes are not calls (TB 11-03: 434 bash calls with no command).
     for body in re.findall(r"(?<!`)[<⟨]tool_call>(.*?)(?:</tool_call>|(?=[<⟨]tool_call>)|$)", text, re.S):
         body = body.strip()
+        body = _function_header(body, types)
         m = re.match(r"<function=([^>\n]+)>(.*?)(?:</function>|$)", body, re.S)
         if m:
             name, inner = m.group(1).strip(), m.group(2)
@@ -83,10 +102,19 @@ def parse_calls(text, tools):
                 continue                      # a required parameter is missing: not a complete call
         else:
             try:
-                j = json.loads(body)
-                name, args = j.get("name"), j.get("arguments", {})
+                try:
+                    j = json.loads(body)
+                except ValueError:
+                    if not body.startswith("{{"):
+                        raise
+                    j = json.loads(body[1:-1] if body.endswith("}}}") else body[1:])    # a small model doubles the braces
             except ValueError:
+                # the slips of the JSON form (Qwen3 8B, kbench 12-12): \' and \$ escapes, the object's last } left out
+                from .native_calls import loads_lenient
+                j = loads_lenient(body)
+            if not isinstance(j, dict):
                 continue
+            name, args = j.get("name"), j.get("arguments", {})
         if name:
             calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                           "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})

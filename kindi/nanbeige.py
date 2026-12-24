@@ -18,7 +18,7 @@ NSPLIT = 16                                                 # decode attention: 
 KERNELS = ("nbq_mv_q4k", "nbq_mv_q5k", "nbq_mv_iq3xxs", "nbq_mv_iq3s", "nbq_mv_iq2s", "nbq_mv2_iq3xxs", "nbq_repack",
            "nbq_add_rms_q8", "nbq_add_rms", "nbq_q8", "nbq_mv_q6k", "nbq_repack_q6k", "nbq_embed_t14", "nbq_attn_part_g4w",
            "lfm_post_add_rms_q8_rows", "lfm_rms_q8_row", "lfm_conv_rows", "lfm_qk_rope_store_rows", "lfm_attn_merge_gate_q8_rows", "lfm_q8_rows", "nbq_swiglu_q8", "nbq_embed_t21", "nbq_embed_t12", "nbq_embed_t13", "nbq_rope_store",
-           "nbq_attn_part", "nbq_attn_merge", "nbq_add", "nbq_argmax_part", "nbq_argmax_final",
+           "nbq_attn_part", "nbq_attn_merge", "nbq_add", "nbq_bias_rows", "nbq_argmax_part", "nbq_argmax_final",
            "nbq_mm_q4k", "nbq_mm_q5k", "nbq_mm_iq3xxs", "nbq_mm_iq3s", "nbq_mm_iq2s", "nbq_mm_iq2s_q4k", "nbq_mm_q6k", "nbq_mm_q4k_q6k", "nbq_attn_part_g5", "nbq_attn_part_g8", "nbq_attn_part_g4", "nbq_fa_prefill_g5", "nbq_fa_prefill_g8", "nbq_fa_prefill_g4",
            "nbq_add_rms_q8_rows", "nbq_swiglu_q8_rows", "nbq_q8_rows", "nbq_rope_store_rows", "nbq_fa_prefill", "nbq_qkv_rope", "nbq_attn_merge_q8", "nbq_attn_merge_q8_rows", "nbq_argmax_rows",
            "nbq_rope_store_q8", "nbq_attn_q8", "nbq_attn_q8_g5", "nbq_attn_q8_g8", "nbq_attn_q8_g4", "nbq_fa_prefill_q8", "nbq_fa_prefill_q8_g5", "nbq_fa_prefill_q8_g8", "nbq_fa_prefill_q8_g4") + tuple(
@@ -61,12 +61,18 @@ def module(cp, src, tc=True, extra=()):
     tensor-core instructions in nbq_mm/nbq_fa/nbq_tcv then load on sm_80+"""
     fast = () if os.environ.get("KINDI_NB_FASTMATH", "1") == "0" else ("--use_fast_math",)
     opts = fast + ("-std=c++14",) + (() if tc else ("-DNBQ_TC=0",)) + tuple(extra)
+    from .cudainc import cuda_include as _cuda_include, matching_include
+    try:
+        root = cp.cuda.get_cuda_path()
+    except Exception:                                        # noqa: BLE001
+        root = None
+    match = matching_include(cp.cuda.nvrtc.getVersion(), root)   # the cuda_fp16.h of this NVRTC, found first
     if cp.cuda.nvrtc.getVersion()[0] < 11 and tc:            # (cards before sm_80 compile for themselves)
         from .tc import _patched_module
         p = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)
-        inc = ("-I" + os.path.join(cp.cuda.get_cuda_path() or "/usr/local/cuda", "include"),)   # cuda_fp16.h
+        inc = ("-I" + (match or _cuda_include()),)   # cuda_fp16.h
         return _patched_module(src, "sm_%d%d" % (p["major"], p["minor"]), opts + inc)
-    return cp.RawModule(code=src, options=opts)
+    return cp.RawModule(code=src, options=(("-I" + match,) if match else ()) + opts)
 
 
 class _RtGraph(object):
@@ -111,12 +117,34 @@ def _end_capture(s):
     return s.end_capture() if hasattr(s, "end_capture") else _RtGraph(s)
 
 
+def volta_mode(cc, env=""):
+    """the prompt GEMM mode of a card without int8 tensor cores: "hmma" (fp16 tensor cores), "dp4a" (dp4a tiles) or ""
+    (check passes of 8 tokens). Defaults: sm_70 hmma; sm_61/62 dp4a (GTX 1080, 2026-12-11: prompt read 52.5 -> 250 tok/s
+    on Llama 3.1 8B Q4_K_M, the same llama.cpp verify result as the 8-token passes); other cards "". KINDI_NB_VOLTA
+    (env) = hmma / dp4a forces a mode, 0 turns it off (the 8-token passes)."""
+    if env in ("hmma", "dp4a"):
+        mode = env
+    elif env == "":
+        mode = "hmma" if cc == 70 else ("dp4a" if cc in (61, 62) else "")
+    else:
+        mode = ""
+    if mode == "hmma" and cc < 70:
+        mode = "dp4a"                                          # (no tensor cores before sm_70)
+    return mode
+
+
 def _smem(cp, f, n):
-    """allow n bytes of dynamic shared memory for kernel f (a RawModule function or a Module function)"""
+    """allow n bytes of dynamic shared memory for kernel f (a RawModule function or a Module function). Up to 48 KB is
+    the default: cards before Volta have no opt-in and refuse the attribute for a kernel with static shared memory too
+    (sm_61); a launch that does not fit then reports its own error."""
     try:
-        f.max_dynamic_shared_size_bytes = n
-    except AttributeError:
-        cp.cuda.driver.funcSetAttribute(f.ptr, 8, n)   # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+        try:
+            f.max_dynamic_shared_size_bytes = n
+        except AttributeError:
+            cp.cuda.driver.funcSetAttribute(f.ptr, 8, n)   # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+    except cp.cuda.driver.CUDADriverError:
+        if n > 48 * 1024:
+            raise
 
 
 def _bus(s):
@@ -134,7 +162,7 @@ def _free_bytes(cp, devices):
     try:
         import subprocess
         q = subprocess.run(["nvidia-smi", "--query-gpu=pci.bus_id,memory.used,memory.total,display_active",
-                            "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=20).stdout
+                            "--format=csv,noheader,nounits"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=20).stdout
         for ln in q.strip().splitlines():
             f = [x.strip() for x in ln.split(",")]
             # a card that drives a desktop (WDDM, more than 1 GB used) pages well before it is full: keep 500 MB more
@@ -269,6 +297,11 @@ class Engine(object):
         self.eps = float(kv[a + ".attention.layer_norm_rms_epsilon"])
         self.base = float(kv.get(a + ".rope.freq_base", 10000.0))
         self.hd = self.n_embd // self.n_head
+        self.arch = a
+        # qwen2 (Qwen2.5, DeepSeek-R1-Distill-Qwen): Q/K/V biases, and the rotary pairs (i, i + hd/2) of the HF layout;
+        # the kernels rotate adjacent pairs, so the Q and K rows (and biases) are reordered per head when loaded
+        self.neox = a == "qwen2"
+        self.qkv_bias = any(n == "blk.0.attn_q.bias" for n, _, _, _ in g.tensors)
         self.vocab = len(kv["tokenizer.ggml.tokens"])
         self.G = self.n_head // self.n_kv
         assert self.hd == 128 and self.G in (4, 5, 7, 8), "nbq.cu is written for 128-wide heads, 4, 5, 7 or 8 per K/V head"
@@ -307,11 +340,8 @@ class Engine(object):
         # Volta (sm_70) has fp16 tensor cores and no int8 MMA. KINDI_NB_VOLTA: hmma (default on sm_70) = the prompt
         # GEMMs on fp16 tensor cores, dp4a = on dp4a tiles; both give the int32 dots of the int8 tensor-core kernels,
         # so the GEMM output is that of sm_80+ bit for bit. 0 = check passes of 8 tokens (before 0.7.0). The prompt
-        # attention takes the per-token kernels. On sm_61 to sm_75 the variable turns a mode on (untested there).
-        vv = os.environ.get("KINDI_NB_VOLTA", "")
-        vmode = vv if vv in ("hmma", "dp4a") else ("hmma" if vv == "" and cc == 70 else "")
-        if vmode == "hmma" and cc < 70:
-            vmode = "dp4a"                                     # (no tensor cores before sm_70)
+        # attention takes the per-token kernels. Pascal (sm_61/62) defaults to dp4a (see volta_mode).
+        vmode = volta_mode(cc, os.environ.get("KINDI_NB_VOLTA", ""))
         self.simt = bool(vmode) and not self.tc and 61 <= cc < 80 and not kepler(cp, devices[0])
         self.vmode = vmode if self.simt else ""
         self.cards = [Card(cp, d, bounds[i], bounds[i + 1], {"tc": self.tc, "vmode": self.vmode})
@@ -440,8 +470,23 @@ class Engine(object):
         cp.cuda.runtime.memcpy(h.data.ptr, a.data.ptr, a.nbytes, 3)
         return h
 
+    def _cpu_rows(self):
+        """the host layers may put FFN rows on the CPU (KINDI_NB_CPUF > 0): nbq_cpu.c is AVX2 and FMA code, so a CPU
+        without them (E5-2600 v2 Xeons of K80 hosts) keeps every row on the card (the slot copies), and says so once"""
+        if not hasattr(self, "_cpu_ok"):
+            self._cpu_ok = CPU_F > 0
+            if self._cpu_ok:
+                from .cpu import feature_report
+                f = feature_report()["features"]
+                miss = [n.upper() for n in ("avx2", "fma") if f.get(n) is False]
+                if miss:
+                    self._cpu_ok = False
+                    self.log("host layer FFN: this CPU has no %s; all rows stay on the card (KINDI_NB_CPUF ignored)"
+                             % " or ".join(miss))
+        return self._cpu_ok
+
     def _upload(self, c, name, host=False, rr=None):
-        if host and c.k35 and CPU_F > 0 and rr is None and self.tinfo[name][1] == 18 \
+        if host and c.k35 and rr is None and self.tinfo[name][1] == 18 and self._cpu_rows() \
                 and name.split(".")[-2] in ("ffn_gate", "ffn_up", "ffn_down"):
             # a host layer FFN matrix: rows [0, rg) for the card, [rg, rows) for the CPU in a step
             ne = self.tinfo[name][0]
@@ -570,9 +615,36 @@ class Engine(object):
         c.kpart = max(getattr(c, "kpart", 0), nc * w.rows)
         return k
 
+    def _neox_rows(self, raw, ne, ty):
+        """the rows of a Q or K matrix (or bias) of a qwen2 file in the order the adjacent-pair RoPE kernels expect:
+        new row 2i + 1 of a head = old row i + hd/2, new row 2i = old row i (a permutation inside each head, made
+        for Q and K alike, so every Q.K dot product is unchanged)"""
+        hd = self.hd
+        if ty == 0:
+            n, rb = int(ne[0]), 4
+        else:
+            n, rb = int(ne[1]), int(ne[0]) // 256 * BLOCK[ty]
+        p = np.arange(hd).reshape(2, hd // 2).T.reshape(-1)
+        perm = (np.arange(n // hd)[:, None] * hd + p[None, :]).reshape(-1)
+        return np.ascontiguousarray(raw[:n * rb].reshape(n, rb)[perm]).reshape(-1)
+
+    def _bias(self, il):
+        """the Q, K and V biases of layer il, concatenated (fp32, the layout of the QKV rows)"""
+        parts = []
+        for t in ("attn_q", "attn_k", "attn_v"):
+            raw, ne, ty = self._raw("blk.%d.%s.bias" % (il, t))
+            assert ty == 0, "kindi: %s bias type %d (expected f32)" % (t, ty)
+            if self.neox and t != "attn_v":
+                raw = self._neox_rows(raw, ne, ty)
+            parts.append(raw.view(np.float32))
+        return self.cp.asarray(np.concatenate(parts))
+
     def _upload_dev(self, c, name, rr=None):
         cp = self.cp
         raw, ne, ty = self._raw(name)
+        if self.neox and name.split(".")[-2] in ("attn_q", "attn_k"):
+            assert rr is None, "kindi: qwen2 Q/K rows cannot be split"
+            raw = self._neox_rows(raw, ne, ty)
         if ty == 0:
             return cp.asarray(raw.view(np.float32).copy())
         rows, cols = int(ne[1]), int(ne[0])
@@ -614,6 +686,8 @@ class Engine(object):
                     c.w[(il, t)] = self._upload(c, "blk.%d.%s.weight" % (il, t))
                 for t in ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"):
                     c.w[(il, t)] = self._upload(c, "blk.%d.%s.weight" % (il, t), host=il in c.host)
+                if self.qkv_bias:
+                    c.w[(il, "bqkv")] = self._bias(il)
                     if il in c.host:
                         cp.get_default_memory_pool().free_all_blocks()
                 if c.k35 or c.host:                  # the repack / reorder copies: back to the driver
@@ -722,15 +796,17 @@ class Engine(object):
             add = c.br if il > c.lo else NULL
             k["nbq_add_rms_q8"]((1,), (1024,), (c.x, add, c.w[(il, "attn_norm")], np.int32(E), eps, c.xq, c.xs))
             wq, wk, wv = c.w[(il, "attn_q")], c.w[(il, "attn_k")], c.w[(il, "attn_v")]
-            if FUSED_QKV and (wq.ty, wk.ty, wv.ty) == (22, 22, 12) and not c.k35 and not self.q8:
+            if FUSED_QKV and (wq.ty, wk.ty, wv.ty) == (22, 22, 12) and not c.k35 and not self.q8 and not self.qkv_bias:
                 k["nbq_qkv_rope"]((self._grid((wq.rows + wk.rows + wv.rows) // 2),), (256,),
                                   (wq.body, wq.d, wk.body, wk.d, wv.body, c.xq, c.xs, np.int32(self.n_head),
                                    np.int32(self.n_kv), np.int32(E), c.pos, theta_scale, c.q, c.kc[il], c.vc[il],
                                    np.int32(self.ctx)))
             else:
-                self._mv(c, wq, c.q)
-                self._mv(c, wk, c.kk)
-                self._mv(c, wv, c.vv)
+                b = c.w.get((il, "bqkv"))
+                kvd = self.n_kv * self.hd
+                self._mv(c, wq, c.q, None if b is None else b[:E])
+                self._mv(c, wk, c.kk, None if b is None else b[E:E + kvd])
+                self._mv(c, wv, c.vv, None if b is None else b[E + kvd:])
                 if self.q8:
                     self._store_q8(c, il, c.q, c.kk, c.vv, 0, 1, c.pos, theta_scale)
                 else:
@@ -974,6 +1050,7 @@ class Engine(object):
             k["nbq_add_rms_q8_rows"]((nt,), (1024,), (c.X, add, c.w[(il, "attn_norm")], np.int32(E), eps, c.XQ, c.XS))
             self._mm3(c, [(c.w[(il, "attn_q")], 0), (c.w[(il, "attn_k")], E),
                           (c.w[(il, "attn_v")], E + self.n_kv * self.hd)], nt, c.QKV, ld)
+            self._qkv_bias(c, il, nt, ld)
             if self.q8:
                 self._store_q8(c, il, c.QKV, c.QKV[0, E:], c.QKV[0, E + self.n_kv * self.hd:], ld, nt, c.P, theta_scale)
             else:
@@ -1119,6 +1196,12 @@ class Engine(object):
             c.k["nbq_tcv_sum"](((w.rows + 255) // 256, n), (256,), (part, np.int32(ns), np.int32(w.rows), np.int32(n), y,
                                                                     np.int32(ldy), np.int32(yo)))
 
+    def _qkv_bias(self, c, il, n, ld):
+        """the Q/K/V biases added to n rows of QKV (row stride ld floats)"""
+        b = c.w.get((il, "bqkv"))
+        if b is not None:
+            c.k["nbq_bias_rows"]((-(-ld // 256), n), (256,), (c.QKV, np.int32(ld), b, np.int32(ld)))
+
     def _check_card(self, c, n, first, head):
         """the launches of an n-token pass on card c (recorded into its graph): the same per-token arithmetic as
         step(), so the n results are the ones n single steps give"""
@@ -1136,7 +1219,7 @@ class Engine(object):
             add = c.BR if il > c.lo else NULL
             k["nbq_add_rms_q8_rows"]((n,), (1024,), (c.X, add, c.w[(il, "attn_norm")], np.int32(E), eps, c.XQ, c.XS))
             wq, wk, wv = c.w[(il, "attn_q")], c.w[(il, "attn_k")], c.w[(il, "attn_v")]
-            if FUSED_QKV and (wq.ty, wk.ty, wv.ty) == (22, 22, 12) and n <= 4 and not c.k35 and not self.q8:
+            if FUSED_QKV and (wq.ty, wk.ty, wv.ty) == (22, 22, 12) and n <= 4 and not c.k35 and not self.q8 and not self.qkv_bias:
                 k["nbq_qkvn_rope_%d" % n]((self._grid((wq.rows + wk.rows + wv.rows) // 2),), (256,),
                                           (wq.body, wq.d, wk.body, wk.d, wv.body, c.XQ, c.XS, np.int32(self.n_head),
                                            np.int32(self.n_kv), np.int32(E), c.P, theta_scale, c.QKV, np.int32(ld),
@@ -1145,6 +1228,7 @@ class Engine(object):
                 self._mvn(c, wq, n, c.QKV, ld, 0)
                 self._mvn(c, wk, n, c.QKV, ld, E)
                 self._mvn(c, wv, n, c.QKV, ld, E + self.n_kv * self.hd)
+                self._qkv_bias(c, il, n, ld)
                 if self.q8:
                     self._store_q8(c, il, c.QKV, c.QKV[0, E:], c.QKV[0, E + self.n_kv * self.hd:], ld, n, c.P,
                                    theta_scale)

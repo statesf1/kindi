@@ -43,6 +43,14 @@ class FaArgs(ctypes.Structure):
                 ("gate", ctypes.c_void_p), ("gst", ctypes.c_longlong)]
 
 
+def hip_opts(gfx):
+    """pf_core.cu's hipRTC options for the card gfx (tools/hip_compile_check.py uses the same list)"""
+    opts = [("--gpu-architecture=" + gfx).encode(), b"--std=c++14"]
+    opts += [("-DFA_BK_%d=%d" % (d, bk)).encode() for d, bk in sorted(HIP_BK.items())]
+    # KINDI_QXG_CFLAGS (development): extra -D options, as in qx_gpu
+    return opts + [o.encode() for o in os.environ.get("KINDI_QXG_CFLAGS", "").split() if o.startswith("-D")]
+
+
 class PF(object):
     def __init__(self):
         self.qx = Kernels()                       # its NVRTC discovery and error check
@@ -52,17 +60,22 @@ class PF(object):
         self.fail = {}                            # card -> the build error: raised again, never rebuilt
 
     def _compile(self, major, minor, dev=0):
-        N = self.qx.nvrtc
+        """the module's bytes, kept in the kernel cache on disk (kindi.qx_gpu.kernel_cache)"""
+        from kindi.qx_gpu import kernel_cache, _gfx
         src = open(os.path.join(HERE, "pf_core.cu"), encoding="utf-8").read().encode()
+        arch = _gfx(dev) if is_hip() else "sm_%d%d" % (major, minor)
+        key = [src, arch, self.qx.nvrtc_version, is_hip(), sorted(HIP_BK.items()) if is_hip() else "",
+               os.environ.get("KINDI_QXG_CFLAGS", "") if is_hip() else ""]
+        return kernel_cache("pf_core-" + arch, key, lambda: self._build_nvrtc(major, minor, dev, src))
+
+    def _build_nvrtc(self, major, minor, dev, src):
+        N = self.qx.nvrtc
         prog = ctypes.c_void_p()
         if N.nvrtcCreateProgram(ctypes.byref(prog), src, b"pf_core.cu", 0, None, None):
             raise RuntimeError("nvrtcCreateProgram failed")
         if is_hip():
             from kindi.qx_gpu import _gfx
-            opts = [("--gpu-architecture=" + _gfx(dev)).encode(), b"--std=c++14"]
-            opts += [("-DFA_BK_%d=%d" % (d, bk)).encode() for d, bk in sorted(HIP_BK.items())]
-            # KINDI_QXG_CFLAGS (development): extra -D options, as in qx_gpu
-            opts += [o.encode() for o in os.environ.get("KINDI_QXG_CFLAGS", "").split() if o.startswith("-D")]
+            opts = hip_opts(_gfx(dev))
         else:
             opts = [("--gpu-architecture=sm_%d%d" % (major, minor)).encode(), b"-default-device", b"--std=c++14"]
         r = N.nvrtcCompileProgram(prog, len(opts), (ctypes.c_char_p * len(opts))(*opts))
