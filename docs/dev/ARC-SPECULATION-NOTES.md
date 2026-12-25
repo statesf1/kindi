@@ -1,4 +1,4 @@
-# DFlash 2 draft head test (branch `dflash2-draft-test`)
+# Arc 140T speculation notes: DFlash 2 draft head (not ported) and n-gram speculation (branch `arc-ngram-speculation`)
 
 Goal: try the RedHatAI Inkling-2-Mini DFlash 2 speculator on the Arc 140T. Speculative decoding code already exists in
 `kindi/inkling2_gen.py` (`attach_dspark_gpu`, `_draft_path`); it was tuned on a 3090 and is untested on the Arc.
@@ -88,7 +88,7 @@ Works on the Arc engine's existing 2..8 column verify pass. Greedy requests only
   `acc` accepted tokens). Used for passes of 2..TMAX tokens only; T=1 and prompt chunks use the old kernel.
   Full-attention K/V is positional and the sliding-window ring has TB spare slots, so only the conv states need rolling back.
 - `kindi/arc/inkling.py`: `_cv`, `rollback_conv`. `kindi/arc/inkserve.py`: `attach_ngram`, `set_history`, `ds_prefill`, `ds_tokens`
-  (the interface the CUDA draft head uses). `kindi/inkling2_gen.py`: attaches it when `KINDI_INKLING_NGRAM=1` (default OFF), `KINDI_INKLING_NGRAM_K` (default 5), `KINDI_INKLING_NGRAM_MIN` (default 3).
+  (the interface the CUDA draft head uses). `kindi/inkling2_gen.py`: attaches it when `KINDI_INKLING_NGRAM=1` (default OFF), `KINDI_INKLING_NGRAM_K` (default 3), `KINDI_INKLING_NGRAM_MIN` (default 3).
 - Test: `python -m tools.arc140t.ngram_test MODEL.gguf --ctx 4096 --n 96 --k 2,3,5,7` (stop the service first; run from an LF copy with tools/__init__.py).
 
 Result, 96 greedy tokens, all 12 runs token-identical to plain decoding:
@@ -99,7 +99,7 @@ Result, 96 greedy tokens, all 12 runs token-identical to plain decoding:
 | chat_code (40 ids) | 1.10x | 1.11x | 1.11x | 1.12x |
 | multi_turn_sys (84 ids) | 1.16x | 1.18x | 1.20x | 1.09x |
 
-Plain decode is 9.7-11.3 tok/s on these. k=5 is the default (k=7 loses on the multi-turn case).
+Plain decode is 9.7-11.3 tok/s on these. The code default is now k=3 (see real Cline traffic below; k=7 loses on the multi-turn case).
 Caveats: short runs (96 tokens), three prompts, engine level (not through the server / Cline); gate with the new kernel: pf 527/528, decode path 523/528 (the T=2..8 passes now run ik_conv_tr), 0 hard misses, same as before; decode T=1 84.5 ms.
 
 ### Through the server (2026-12-24, service on the branch code, KINDI_INKLING_NGRAM=1, `tools/arc140t/ngram_server_test.py`)
@@ -108,3 +108,25 @@ greedy with speculation off (repeat_penalty 1.001) 9.3, sampled (temperature 0.7
 Unit change: `~/.config/systemd/user/kindi-arc-inkling.service` got `KINDI_INKLING_NGRAM=1` and `WorkingDirectory=~/.kindi/src-prefill` (backup `~/kindi-arc-inkling.service.bak-ngram`).
 `python -m kindi` imports from the working directory first, so a PYTHONPATH change alone does not select the code; the old unit therefore ran
 `~/.kindi/src-arc140t` whatever PYTHONPATH said. `~/.kindi/src-prefill` is an LF copy of this branch (refresh it with the tar/sed step after changing the branch).
+
+### Real Cline traffic (Inkling-2-Mini Q4_K_M, Cline 4.1.30, OpenAI-compatible, temperature 0)
+| k | requests | drafted | accepted | tokens/pass | median tok/s |
+|---|---|---|---|---|---|
+| 5 | 31 (night + morning) | 19,340+ | 36-39% | 2.80-2.94 | 9.0-9.5 (no-spec baseline about 8.8) |
+| 3 | 5 (plan turn), then Act runs | 2,085 | 63% | 2.89 | 8.6-13.3; edit-heavy replies 13-15 (accept about 80%) |
+
+A 6-token pass costs about 2.8 plain steps and a 4-token pass about 2.1 (verify table above), so k=5 only broke even at 36% accept; k=3 gives about 1.4x on
+speculative passes. Hence the default of 3. The sample is small; adaptive draft length by match length is untried.
+The unit sets `KINDI_INKLING_NGRAM=1 KINDI_INKLING_NGRAM_K=3` explicitly (backups: `~/kindi-arc-inkling.service.bak-ngram`, `.bak-k5`).
+
+### Operating notes for agentic clients (Cline)
+- **Output limit.** Cline sends max_tokens from its "Max Output Tokens" setting (a 4096 value truncated replies; `finish_reason=length`; an unfinished tool call
+  is forwarded as raw text, `server.py` ~1339). Set 16384.
+- **Cline's editor tool rejects new_text/old_text over 6,000 characters** (cline/cline issue 13263, open; affects 4.1.x; PRs 13693 and 14441 pending). The model
+  knows this and burns 4k+ tokens per turn deciding how to split. Rules file: keep each call under 4,500 characters, create then `insert_line` to append,
+  do not discuss it; use PROGRESS.md for recovery.
+- **Compaction costs a full reprefill** (prefix changes, 0 reused): about 100-145 s for 12-16k tokens at ~115 tok/s. Compact late, use the basic strategy
+  (agentic summaries cost 1-2k generated tokens plus a weak summarizer).
+- **Reasoning.** No token budget exists for Inkling (`thinking_budget_tokens` is honored only by the lightning/nanbeige/server paths). The only lever is
+  `reasoning_effort` (per request, or server-wide `KINDI_INKLING_EFFORT`, unset now = template default). Untested; effort 0 turns thinking off.
+- **KINDI_CTX** is 32768 on the unit; Cline's Context Window must not exceed it. Speculation needs temperature 0 (the server default otherwise is 1.0, no speculation).

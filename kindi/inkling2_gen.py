@@ -242,7 +242,7 @@ class InklingBackend(object):
                 self.log("Inkling: no speculative decoding (%s)" % e)
         if not self.spec and hasattr(self.eng, "attach_ngram") and os.environ.get("KINDI_INKLING_NGRAM", "0") == "1":
             # no draft model: n-gram (prompt lookup) speculation on the Arc engine, greedy requests only
-            self.eng.attach_ngram(k=int(os.environ.get("KINDI_INKLING_NGRAM_K", "5") or 5),
+            self.eng.attach_ngram(k=int(os.environ.get("KINDI_INKLING_NGRAM_K", "3") or 3),
                                   nmin=int(os.environ.get("KINDI_INKLING_NGRAM_MIN", "3") or 3))
             self.spec = True
             self.log("Inkling: n-gram speculation (k=%d)" % self.eng.ng["k"])
