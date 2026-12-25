@@ -101,3 +101,10 @@ Result, 96 greedy tokens, all 12 runs token-identical to plain decoding:
 
 Plain decode is 9.7-11.3 tok/s on these. k=5 is the default (k=7 loses on the multi-turn case).
 Caveats: short runs (96 tokens), three prompts, engine level (not through the server / Cline); gate with the new kernel: pf 527/528, decode path 523/528 (the T=2..8 passes now run ik_conv_tr), 0 hard misses, same as before; decode T=1 84.5 ms.
+
+### Through the server (2026-12-24, service on the branch code, KINDI_INKLING_NGRAM=1, `tools/arc140t/ngram_server_test.py`)
+Code-edit prompt (12-function file, "rename every function", 700 tokens out): greedy + speculation 16.8 and 16.2 tok/s (drafted 621, accepted 497 in 125 passes),
+greedy with speculation off (repeat_penalty 1.001) 9.3, sampled (temperature 0.7) 9.5. Speculation on and off gave the same text. About 1.75x.
+Unit change: `~/.config/systemd/user/kindi-arc-inkling.service` got `KINDI_INKLING_NGRAM=1` and `WorkingDirectory=~/.kindi/src-prefill` (backup `~/kindi-arc-inkling.service.bak-ngram`).
+`python -m kindi` imports from the working directory first, so a PYTHONPATH change alone does not select the code; the old unit therefore ran
+`~/.kindi/src-arc140t` whatever PYTHONPATH said. `~/.kindi/src-prefill` is an LF copy of this branch (refresh it with the tar/sed step after changing the branch).
