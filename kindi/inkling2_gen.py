@@ -47,6 +47,19 @@ def _lcp(a, b):
     return i
 
 
+def _debug_dump(kind, obj):
+    """KINDI_DEBUG_DUMP=<dir>: write each request (req) and each unparsable tool call (badcall) as JSON there"""
+    d = os.environ.get("KINDI_DEBUG_DUMP")
+    if not d:
+        return
+    try:
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "%s-%s.json" % (time.strftime("%H%M%S"), kind)), "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def parse_call(header, body, names, call_id=None):
     """one tool call: the message header (the tool name) and its JSON body {"name": ..., "args": {...}} -> an OpenAI
     tool call, or None when it is not a call of an offered tool"""
@@ -252,6 +265,7 @@ class InklingBackend(object):
     # ---- prompt reading
     def _render(self, req, tools):
         from .inkling2_chat import render
+        _debug_dump("req", req)
         kw = req.get("chat_template_kwargs") or {}
         effort = kw.get("reasoning_effort", req.get("reasoning_effort"))
         if effort is None:
@@ -547,6 +561,7 @@ class InklingBackend(object):
         calls = reply.calls if tools else []
         if reply.bad:
             self.log(self.name + ": a tool call did not parse: %r" % reply.bad[0][:200])
+            _debug_dump("badcall", {"bad": reply.bad, "tools": [t.get("function", {}).get("name") for t in (tools or [])]})
         if calls:
             finish = "tool_calls"
         K.stats["prompt_tokens"] += len(ids)
