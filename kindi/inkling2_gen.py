@@ -240,6 +240,12 @@ class InklingBackend(object):
                 # 12-01 session 8, so both drafters keep the default)
             except Exception as e:  # noqa: BLE001 - drafting is optional; plain decoding goes on
                 self.log("Inkling: no speculative decoding (%s)" % e)
+        if not self.spec and hasattr(self.eng, "attach_ngram") and os.environ.get("KINDI_INKLING_NGRAM", "0") == "1":
+            # no draft model: n-gram (prompt lookup) speculation on the Arc engine, greedy requests only
+            self.eng.attach_ngram(k=int(os.environ.get("KINDI_INKLING_NGRAM_K", "5") or 5),
+                                  nmin=int(os.environ.get("KINDI_INKLING_NGRAM_MIN", "3") or 3))
+            self.spec = True
+            self.log("Inkling: n-gram speculation (k=%d)" % self.eng.ng["k"])
         if os.environ.get("KINDI_INKLING_SELFCHECK", "1") != "0":
             self.selfcheck()
 
@@ -485,6 +491,8 @@ class InklingBackend(object):
             greedy, row, reuse = self._read(ids, want_logits, spec=use_spec)
             if use_spec:
                 fed, spec_st = [], {}
+                if hasattr(self.eng, "set_history"):
+                    self.eng.set_history(ids)
                 spec_it = self.eng.ds_tokens(greedy, max_new, k=self.spec_k, stats=spec_st, fed=fed)
             K.busy.update(read=len(ids) - reuse, cached=reuse, phase="generating")
             prompt_done = time.time()
@@ -563,4 +571,6 @@ class InklingBackend(object):
         """the official draft head on the GPU (greedy requests), or off"""
         if not self.spec:
             return {"enabled": False, "method": None}
+        if hasattr(self.eng, "ng"):
+            return {"enabled": True, "method": "ngram", "k": self.eng.ng["k"], "greedy_only": True}
         return {"enabled": True, "method": "dspark-gpu", "k": self.spec_k, "greedy_only": True}

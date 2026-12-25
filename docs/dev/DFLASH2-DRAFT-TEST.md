@@ -79,3 +79,25 @@ The drafter pass (about 0.8 GB BF16, one block of 8) probably adds 0.1-0.15 of a
 Best K is 3 (K=7 loses on chat). Caveats: published numbers are at temperature 1.0, not greedy; not measured on Arc.
 The Kindi loader (`kindi/inkling2_df2.py`: 5 layers, FF 6912, taps 5/23/41/48, inco.ai checkpoint) does not match this
 checkpoint (README: 3 layers, FF 9216, taps 0/41/42/47/48), so even the CUDA path needs adapting.
+
+## N-gram (prompt-lookup) speculation prototype (2026-12-24)
+No draft model: the draft is the continuation of the most recent earlier occurrence of the last 3-5 tokens of prompt + reply.
+Works on the Arc engine's existing 2..8 column verify pass. Greedy requests only (temperature 0, no repeat penalty), same tokens as plain decoding.
+
+- `kindi/arc/inkling.cl`: `ik_conv_tr` (ik_conv that also keeps the call's inputs) and `ik_conv_roll` (puts the 3-row conv history back after
+  `acc` accepted tokens). Used for passes of 2..TMAX tokens only; T=1 and prompt chunks use the old kernel.
+  Full-attention K/V is positional and the sliding-window ring has TB spare slots, so only the conv states need rolling back.
+- `kindi/arc/inkling.py`: `_cv`, `rollback_conv`. `kindi/arc/inkserve.py`: `attach_ngram`, `set_history`, `ds_prefill`, `ds_tokens`
+  (the interface the CUDA draft head uses). `kindi/inkling2_gen.py`: attaches it when `KINDI_INKLING_NGRAM=1` (default OFF), `KINDI_INKLING_NGRAM_K` (default 5), `KINDI_INKLING_NGRAM_MIN` (default 3).
+- Test: `python -m tools.arc140t.ngram_test MODEL.gguf --ctx 4096 --n 96 --k 2,3,5,7` (stop the service first; run from an LF copy with tools/__init__.py).
+
+Result, 96 greedy tokens, all 12 runs token-identical to plain decoding:
+
+| prompt | k=2 | k=3 | k=5 | k=7 |
+|---|---|---|---|---|
+| copy (1,456-token case twice, 2,912 ids) | 1.66x | 1.81x | 1.74x | 2.11x |
+| chat_code (40 ids) | 1.10x | 1.11x | 1.11x | 1.12x |
+| multi_turn_sys (84 ids) | 1.16x | 1.18x | 1.20x | 1.09x |
+
+Plain decode is 9.7-11.3 tok/s on these. k=5 is the default (k=7 loses on the multi-turn case).
+Caveats: short runs (96 tokens), three prompts, engine level (not through the server / Cline); gate with the new kernel: pf 527/528, decode path 523/528 (the T=2..8 passes now run ik_conv_tr), 0 hard misses, same as before; decode T=1 84.5 ms.

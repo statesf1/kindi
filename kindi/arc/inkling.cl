@@ -483,6 +483,38 @@ kernel void ik_conv(global float* x, int xs, int C, int T, global const float* W
     Hs[c] = x0; Hs[C + c] = x1; Hs[2 * C + c] = x2;
 }
 
+/* ik_conv for verify passes (2 .. TMAX tokens) that may be partly rejected (n-gram speculation): the same arithmetic, and
+   tr [3 + T][C] keeps the three inputs held before the call and the T inputs of the call, so that ik_conv_roll can put
+   the state after `acc` of the tokens back (the state after acc tokens = rows acc .. acc + 2) */
+kernel void ik_conv_tr(global float* x, int xs, int C, int T, global const float* W, global float* Hs,
+                       global const float* dyn, global float* tr) {
+    const int c = get_global_id(0);
+    if (c >= C) return;
+    float x0 = Hs[c], x1 = Hs[C + c], x2 = Hs[2 * C + c];
+    tr[c] = x0; tr[C + c] = x1; tr[2 * C + c] = x2;
+    const float4 w = vload4(c, W);
+    const float sc = dyn ? (1.f / 3.f) : (1.f / sqrt(5.f));
+    const int nh = C / IKHD, h = c / IKHD;
+    for (int t = 0; t < T; t++) {
+        const float x3 = x[(long)t * xs + c];
+        tr[(long)(3 + t) * C + c] = x3;
+        float o = x0 * w.x + x1 * w.y + x2 * w.z + x3 * w.w;
+        if (dyn) {
+            const float4 dt = vload4(t * nh + h, dyn);
+            o += x3 * dt.x + x2 * dt.y + x1 * dt.z + x0 * dt.w;
+        }
+        x[(long)t * xs + c] = (x3 + o) * sc;
+        x0 = x1; x1 = x2; x2 = x3;
+    }
+    Hs[c] = x0; Hs[C + c] = x1; Hs[2 * C + c] = x2;
+}
+kernel void ik_conv_roll(global float* Hs, global const float* tr, int C, global const int* acc) {
+    const int c = get_global_id(0);
+    if (c >= C) return;
+    const int a = acc[0];
+    for (int j = 0; j < 3; j++) Hs[j * C + c] = tr[(long)(a + j) * C + c];
+}
+
 /* ---------------------------------------------------------------- router and experts
    probs = sigmoid(logits [T][E]); the NU largest of probs + bias (ties: the lower index); weights = their probs *
    scale / sum. One work-group of E lanes per token */

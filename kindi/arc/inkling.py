@@ -217,6 +217,9 @@ class Model(object):
             cap = (SWA + T) if self.L[ip]["swa"] else self.ctx
             self.kv.append((cap, d.alloc(2 * cap * GQA), d.alloc(2 * cap * GQA)))
             self.hist.append((f(3 * GQA), f(3 * GQA), f(3 * D), f(3 * D)))
+        # verify passes (2 .. TMAX tokens): the convolution inputs of the call, to put the state back after a partial accept
+        self.ctr = [tuple(f((3 + TMAX) * c) for c in (GQA, GQA, D, D)) for _ in self.hist]
+        self.accb, self.roll_g = d.alloc(4), None
         self.reset()
 
     def reset(self):
@@ -296,8 +299,8 @@ class Model(object):
                                                                           self.vd, NKV * 4])
             kd, vd = self.kd, self.vd
         hk, hv, ha, hf = self.hist[il]
-        k.ik_conv.append(cl, ((GQA + 255) // 256,), (256,), [self.kx, GQA, GQA, T, L["attn_k_conv"], hk, kd])
-        k.ik_conv.append(cl, ((GQA + 255) // 256,), (256,), [self.vx, GQA, GQA, T, L["attn_v_conv"], hv, vd])
+        self._cv(cl, T, il, 0, self.kx, GQA, L["attn_k_conv"], hk, kd)
+        self._cv(cl, T, il, 1, self.vx, GQA, L["attn_v_conv"], hv, vd)
         cap, kc, vc = self.kv[il]
         ka.ik_prep.append(cl, (T, NH + NKV + 1), (HD,), [self.q, self.kx, GQA, self.vx, GQA, self.r, L["attn_q_clip"],
                                              L["attn_rel_clip"], 0 if swa else 1, self.prm, cap, kc, vc])
@@ -317,7 +320,7 @@ class Model(object):
         else:
             self._quant(cl, self.att, T * QDIM, self.xq, self.xs)
             L["attn_output"].append(cl, T, self.xq, self.xs, self.o, D)
-        k.ik_conv.append(cl, ((D + 255) // 256,), (256,), [self.o, D, D, T, L["attn_post_conv"], ha, None])
+        self._cv(cl, T, il, 2, self.o, D, L["attn_post_conv"], ha, None)
         n = T * D
         if ip % BLOCK == 0:
             dev.copy(self.blk, self.inpsa, 4 * n, dst_off=4 * nblk * self.TB * D, cl=cl)
@@ -338,9 +341,30 @@ class Model(object):
         else:
             self._experts(cl, T, L)
         k.ik_comb.append(cl, ((n + 255) // 256,), (256,), [self.ye, self.wts, NU, T, self.o])
-        k.ik_conv.append(cl, ((D + 255) // 256,), (256,), [self.o, D, D, T, L["ffn_post_conv"], hf, None])
+        self._cv(cl, T, il, 3, self.o, D, L["ffn_post_conv"], hf, None)
         k.ik_add.append(cl, ((n + 255) // 256,), (256,), [self.cur, self.ffninp, self.o, np.int64(n)])
         return nblk
+
+    def _cv(self, cl, T, il, i, x, C, W, hs, dyn):
+        """a short convolution; the verify passes (2 .. TMAX tokens) also keep the call's inputs (ik_conv_tr)"""
+        if 2 <= T <= TMAX:
+            self.k.ik_conv_tr.append(cl, ((C + 255) // 256,), (256,), [x, C, C, T, W, hs, dyn, self.ctr[il][i]])
+        else:
+            self.k.ik_conv.append(cl, ((C + 255) // 256,), (256,), [x, C, C, T, W, hs, dyn])
+
+    def rollback_conv(self, acc):
+        """after a verify pass of T >= acc tokens (2 .. TMAX): the convolution states as after the first acc tokens
+        (the caller sets pos; the K / V rows of the rejected tokens are overwritten by the next pass)"""
+        if self.roll_g is None:
+            g = self.dev.graph()
+            for il in range(len(self.hist)):
+                for i, C in enumerate((GQA, GQA, D, D)):
+                    self.k.ik_conv_roll.append(g.cl, ((C + 255) // 256,), (256,),
+                                               [self.hist[il][i], self.ctr[il][i], C, self.accb])
+            g.end()
+            self.roll_g = g
+        self.dev.upload(self.accb, np.asarray([acc], np.int32))
+        self.roll_g.run()
 
     def _bf16(self, cl, x, n, xb):
         self.k.ik_tobf16.append(cl, ((n + 255) // 256,), (256,), [x, np.int64(n), xb])
