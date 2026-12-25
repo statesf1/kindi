@@ -1,0 +1,119 @@
+# Dory 2.0 (NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16) - spec for the Kindi Arc port
+
+Sources (all read 2026-12-25):
+- HF `config.json`, `model.safetensors.index.json`, README (nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16)
+- llama.cpp fork `shan18/llama.cpp`, branch `nemotron-academia`, pinned rev `c7a2009584dce855eb7dece379010e89f1ceb521`
+  (upstream draft PR ggml-org/llama.cpp#32766, blocked on rectangular GDN #32765): `src/models/dory2.cpp`, `conversion/dory2.py`
+- vLLM fork `fladhak/vllm` branch `dory2-rebase-20261103` (PR vllm-project/vllm#69214) - NOT yet read
+- Paper arXiv 2610.12582 - NOT yet read. The loop seam / state_update semantics below come from the llama.cpp graph only.
+
+Everything here is the llama.cpp reading. Nothing is verified against the HF modeling code (none shipped in the repo) or a running model.
+
+## 1. Hyperparameters (config.json)
+| key | value |
+|---|---|
+| hidden / vocab / ctx | 3072 / 131072 / 262144, untied lm_head, RMSNorm eps 1e-5 |
+| sublayers (`num_hidden_layers`) | 52 = 14 input + 24 recurrent + 14 output. Each entry of `layer_types` is ONE sublayer: `linear_attention` (M), `full_attention` (*), or `mlp` (-). A "layer" is a mixer or an MLP, not a block |
+| pattern | M,-,M,-,M,*,-,M,-,M,-,M,*,-, ... (6 attention sublayers, 23 GDP, 23 MLP) |
+| attention | 24 heads, 8 KV heads, head_dim 128, no bias, scale 1/sqrt(128); RoPE/position handling is NOT visible in dory2.cpp (build_attn is passed no rope) - check, likely NoPE |
+| MLP | up 3072->12288, ReLU^2, down 12288->3072 (no gate) |
+| GDP | Hv=96 value heads x Dv=32, Hk=8 key heads x Dk=64, conv kernel 4, m=3 Householder steps |
+| loops | `n_recurrent_loops`=4 (config default; README recommends 2), per-request 1..4 |
+| loop conditioning | cond size 256, max loops 4, adapter rank 256, input mixing on |
+
+## 2. Tensors (HF names)
+- `model.embed_tokens`, `lm_head`, `model.norm_f`; `model.layers.{0..51}.norm.weight` (pre-norm per sublayer, all 52)
+- MLP: `mixer.up_proj`, `mixer.down_proj`
+- Attention (6): `mixer.{q,k,v,o}_proj`
+- GDP (23), shapes from the llama.cpp loader (key_dim=Hk*Dk=512, value_dim=Hv*Dv=3072, m=3):
+  `q_proj` 3072->512, `k_proj` 3072->m*512, `v_proj` 3072->m*3072, `z_proj` 3072->3072 (output gate), `a_proj` 3072->96,
+  `b_proj` 3072->m*96, `A_log` [96], `dt_bias` [96], `conv1d.weight` [conv_dim, 4] with conv_dim = m*3072 + (m+1)*512 = 11264,
+  `mixer.norm.weight` [3072], `out_proj` 3072->3072.
+  NOTE: the index also lists `mixer.up_proj/down_proj` x23 - these are the 23 MLPs, not GDP tensors.
+- Per recurrent+output sublayer (layers 14..51, 38 of them) `loop_conditioning.*`: gamma_head, beta_head, gate_head (256->3072, with bias),
+  adapter_gate (256->256, bias), up_proj (256->3072), down_proj (3072->256)
+- Global loop machinery: `model.loop_conditioner.mlp.{0,1}` (512->256, 256->256), `model.loop_seam.{entry_gamma,entry_beta,exit_gate,input_mix}`
+  (256->3072, bias), `loop_seam.entry_norm.weight`, `model.state_update.proj` (3072->3072, bias), `model.state_update.base_alpha_raw` [3072]
+- Conversion: `A_log` -> `-exp(A_log)` (fp32), `conv1d.weight` squeeze(1), everything else straight copy.
+
+## 3. Forward pass (from dory2.cpp `graph::graph` / `build_layer` / `build_gdp`)
+```
+x = embed(tokens)
+for p in 0..13:  x = sublayer(p, x, cond=None)                 # input block
+h_in = x ; state = x ; alpha = softplus(base_alpha_raw)
+for k in 0..K-1:                                              # K = num_loops, 1..4
+    c_k = condition(progress=(k+1)/K, budget=min(K,4)/4)
+    loop_in = state + h_in
+    cur = loop_in
+    if k > 0:
+        cur = rmsnorm(cur, entry_norm) * (1 + entry_gamma(c_k)) + entry_beta(c_k)
+        if input_mixing: cur += h_in * input_mix(c_k)
+    for p in 14..37: cur = sublayer(p, cur, c_k)               # SAME 24 weight sublayers every loop
+    beta = sigmoid(state_update(loop_in)) * alpha
+    new_state = state + beta * (cur - state)
+    gate = exit_gate(c_k) + (1 if k == 0 else 0)
+    state = state + (new_state - state) * gate
+x = state
+for p in 38..51: x = sublayer(p, x, c_K)                       # output block uses LAST loop's condition
+logits = lm_head(rmsnorm(x, norm_f))
+
+condition(prog, bud): half=128, freq=exp(-ln(100)*i/half); e(v)=concat(cos(100*v*freq), sin(100*v*freq));
+    c = down(silu(up(concat(e(prog), e(bud)))))                # up: 512->256, down: 256->256, both with bias
+
+sublayer(p, x, c):  r = x; y = rmsnorm(x, norm[p])
+    if c: y = y*(1+gamma_p(c)) + beta_p(c); gate = 1+gate_p(c);
+          if adapter: y += up_p( down_p(y) * adapter_gate_p(c) )       # rank-256 bottleneck, gated
+    y = mixer_p(y)  [MLP: down(relu(up(y))^2) | attention | GDP]
+    if c: y *= gate
+    return r + y
+```
+Note the conditioning (gamma/beta/gate/adapter) exists for layers 14..51 only, input block (0..13) has none. Per-loop conditions are
+tiny (256-d vectors) and can be precomputed per request.
+
+## 4. GDP (gated DeltaProduct) layer
+Per token, with y = rmsnorm'd input:
+1. q=q_proj(y) [512], k=k_proj(y) [3*512], v=v_proj(y) [3*3072], z=z_proj(y) [3072]
+2. mixed = concat(v, k, q) (conv_dim 11264) -> causal depthwise conv1d (kernel 4, state = last 3 inputs) -> SiLU
+3. split back: v_i (i<3) [96 x 32], k_i [8 x 64], q [8 x 64]. L2-normalize k_i and q (eps 1e-6). Heads: each key head is shared by Hv/Hk = 12 value heads.
+4. g = -exp(A_log) * softplus(a_proj(y) + dt_bias) [96]; b_i = sigmoid(b_proj(y))[i] [96 each]
+5. Recurrence, S per value head [Dk=64][Dv=32]: S *= exp(g) once, then for i in 0..2 (sequentially):
+   `S += k_i (v_i - S^T k_i) * b_i`  (beta-scaled delta rule), and the output is o = S^T q taken ONLY after the last (i=2) step
+   (llama.cpp feeds the delta-net op m*T "tokens" with g=[g,0,0] per token and keeps the last output per token)
+6. out = rmsnorm_per_group(o * silu(z)) (groups of Dv*Hv/Hk = 384, eps 1e-5) * norm.weight, then out_proj.
+
+## 5. State and cache
+- Block composition: input 6 GDP / 2 attn / 6 MLP; recurrent 11 GDP / 3 attn / 10 MLP; output 6 GDP / 1 attn / 7 MLP.
+- GDP recurrent state per virtual layer: S 96x64x32 fp32 = 192 KiB, conv state 3 x 11264 x 4 B = 132 KiB. **State is per loop** (virtual layer),
+  not shared. Virtual GDP layers = 6 + 11K + 6 (K=4: 56) -> ~18 MiB per sequence at K=4. Small.
+- Attention KV: `per_loop` (default; each recurrent attention sublayer keeps a separate KV per loop: 3 x K caches) vs `last_loop`
+  (3 caches, holding the final loop's K/V only - llama.cpp maps cache_layer to the physical layer). KV is 8 heads x 128 x 2 x 2 B = 4 KiB/token/attn layer (fp16).
+  Total attention caches: 3 (in/out) + 3K -> K=4: 15 caches = 60 KiB/token (~15 GiB at 256K), last_loop: 6 caches = 24 KiB/token. Use a short ctx on the 140T.
+
+## 6. Gap analysis vs the Kindi Arc engine (`kindi/arc/gdn.cl`, `qwen35.py`)
+| need | Kindi today | work |
+|---|---|---|
+| GDN scan, DK/DV | hardcoded `DK 128, DV 128`, one work-group of DV lanes per head, state in registers | Dory is Dk=64, Dv=32: make DK/DV compile-time macros; 32 lanes per head x 96 heads (also fits a SIMD16 pair) |
+| m=3 Householder steps | single delta update per token | extend scan: decay once, loop 3 (k_i, v_i, b_i), emit o after the last. State stays in registers |
+| V-head -> K-head map | `hk = hv % NK` (Qwen "tile" order) | llama.cpp's repeat is **grouped** (`hk = hv / (Hv/Hk)`), because Dory's conversion does not retile. Must match the HF reference - verify |
+| q scaling | q * 1/sqrt(DK) in `k_gdn_prep` | llama.cpp's L2 norm only (scaling presumably inside build_delta_net); verify against reference |
+| conv | `k_gdn_conv` for Qwen layout (q\|k\|v) | new layout v(m)\|k(m)\|q, C=11264, kernel 4 |
+| out gating/norm | `k_gdn_norm`: rms(o)*w*silu(z) | norm is per group of 384 over silu(z)*o (gate BEFORE norm, opposite of Qwen's order); new variant |
+| MLP | SwiGLU assumed | ReLU^2, 2 matrices |
+| attention | GQA with RoPE (Qwen) | 24/8x128, check RoPE vs NoPE |
+| conditioning math | none | small GEMVs (256->3072 x several per sublayer per loop) + cos/sin embedding; precompute c_k per request |
+| layer reuse / loops | none | one weight set executed K times with per-virtual-layer GDP state and KV |
+| `num_loops` request param | none | per-request, 1..4; cache keys must include it (KV differs by loop count) |
+Memory: 4B params -> ~8 GB BF16, ~2.3 GB Q4_K_M-class, fine for the 10 GB WSL limit. Decode at K loops runs (14+24K+14) sublayers, i.e. K=2 -> 76/52 of the
+unlooped depth, K=4 -> 124/52 = 2.4x per-token weight traffic.
+
+## 7. Open questions (resolve before kernel work)
+1. RoPE/NoPE for the 6 attention layers (dory2.cpp passes no rope; check vLLM fork + paper).
+2. Exact GDP decay/beta/q-scale and head-grouping semantics (read vLLM fork + `build_delta_net` in llama.cpp, then confirm with a CPU reference).
+3. Order of v/k/q in the conv input and exactly which delta step produces the output (llama.cpp says last).
+4. Tokenizer/chat template (`chat_template.jinja`, reasoning `<think>` handling, `enable_thinking`); tokenizer.json is GPT2-BPE-like in the converter.
+5. Whether weights can be quantized safely: the conditioning/adapter tensors are tiny - keep fp16/fp32; quantize only mixer/MLP/embedding.
+6. Self-speculation (`loop_draft`, draft_loops < K) is vLLM-only today; it needs separate state per draft loop count. Defer.
+
+## 8. Plan deltas from the earlier feasibility
+- Effort is higher than first thought: conditioning, the loop seam, state_update and adapters are extra machinery beyond "looped layers + DeltaProduct". Still feasible; the llama.cpp graph is only 328 lines and is a precise spec.
+- Next: step 2 (CPU/NumPy reference of the above, checked on the 4B weights against the GGUF in llama.cpp if buildable, or against the vLLM fork).
