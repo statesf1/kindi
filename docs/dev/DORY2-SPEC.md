@@ -209,3 +209,17 @@ Redeploy after code changes: `git archive HEAD kindi` -> extract into `~/.kindi/
 ### 14.1 Long context (32k)
 
 Server defaults: ctx 32768, max output 16384 (same window as the Inkling unit). The attention kernel was serial over positions (24 work-groups per token: 4.4 tok/s at 3.8k context); it is now split over 32 position chunks plus a merge (`k_attn_part`/`k_attn_merge`). Measured K=2: decode 71 ms/token with an 8k context, prefill 61 tok/s at 1k and 50 tok/s at 8k. KV cache at 32k is about 2.4 GB (K=2, F32). A full 32k prompt takes roughly 11-12 minutes to prefill.
+
+## 15. Checkpoint: Cline testing (2026-12-25)
+
+State: branch `dory2-integration` pushed to the fork; engine K=2 about 14 tok/s decode, 32k ctx / 16k output, split-position attention; unit `kindi-arc-dory2` on :8116.
+
+Cline results:
+- Chat and plan-file review (Plan mode): sensible output.
+- Act mode: no agent tool calls happen. The model emits its own tool format as plain content, e.g. `<tool_call><function=run_commands><parameter=commands>["ls -la", ...]</parameter></function></tool_call>` (Qwen/Nemotron-style; the tool name `run_commands` is not one of Cline's tools). The server renders `tools` into the template but does not parse replies, so Cline sees text, not a tool call.
+- It does not pick up the OS: it uses unix commands (`ls`, `find`) under PowerShell although Cline's system prompt states the OS/shell.
+
+Open items, in order:
+1. Parse `<tool_call>` blocks in `doryserve.py` into OpenAI `tool_calls` (streaming and non-streaming, `finish_reason: tool_calls`), and render `tool` role messages and prior `tool_calls` through the chat template. Check whether Cline is sending native tools or its XML-in-prompt format; for the XML format the model must reproduce Cline's tags, which needs prompt/sampling testing.
+2. The wrong tool names and OS ignorance suggest the 4B model follows Cline's long system prompt poorly (or the quantization/K=2 hurts instruction following): compare with bf16 on the CPU reference with the same prompt; try K=4 and lower temperature (0.3-0.6).
+3. Map `reasoning_effort` to `enable_thinking`/`num_loops` on the server (suggested: low = no thinking, medium = thinking K=2, high = K=4).
