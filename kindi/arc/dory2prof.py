@@ -14,14 +14,53 @@ from kindi.arc import ze
 from kindi.arc.dory2 import Dory2
 
 
+def gpu_times(e, ids):
+    """GPU time per kernel type of one decode token: its launches are captured while the token is recorded, then each type's launches
+    are replayed back to back in a command list of their own (launch gaps are about 1 us there)"""
+    d = e.dev
+    cap = []
+    orig = ze.Kernel.append
+
+    def grab(self, cl, groups, local, args):
+        cap.append((self, groups, local, list(args)))
+        orig(self, cl, groups, local, args)
+    e.forward(ids[:20], logits=False)
+    e.graphs = {}
+    ze.Kernel.append = grab
+    try:
+        e._chunk([ids[20]], "last")
+    finally:
+        ze.Kernel.append = orig
+    by = {}
+    for k, g_, l_, a_ in cap:
+        by.setdefault(k.name, []).append((k, g_, l_, a_))
+    rows = []
+    for name, lst in by.items():
+        g = d.graph()
+        for k, g_, l_, a_ in lst:
+            orig(k, g.cl, g_, l_, a_)
+        g.end()
+        g.run(); d.sync()
+        t = time.perf_counter()
+        for _ in range(3):
+            g.run()
+        rows.append((name, len(lst), (time.perf_counter() - t) / 3))
+    tot = sum(r[2] for r in rows)
+    print("GPU time of one decode token (K=%d): %.1f ms in %d launches" % (e.loops, tot * 1e3, len(cap)))
+    for name, n, t in sorted(rows, key=lambda r: -r[2]):
+        print("  %-18s %5d launches  %8.2f ms  %7.1f us each" % (name, n, t * 1e3, t / n * 1e6))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("gguf"); ap.add_argument("golden")
     ap.add_argument("--loops", type=int, default=2); ap.add_argument("--steps", type=int, default=6)
-    ap.add_argument("--prefill", action="store_true")
+    ap.add_argument("--prefill", action="store_true"); ap.add_argument("--gpu", action="store_true")
     a = ap.parse_args()
     ids = [int(x) for x in np.load(a.golden)["ids"]]
     e = Dory2(a.gguf, ctx=256, loops=a.loops)
+    if a.gpu:
+        return gpu_times(e, ids)
     e.forward(ids[:20], logits=False)
     t0 = time.time()
     for t in ids[20:]:

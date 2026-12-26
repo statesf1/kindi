@@ -24,7 +24,16 @@ from kindi.arc.qwen35 import Mat
 
 CL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dory2.cl")
 F32 = 0
+GRAPH = os.environ.get("KINDI_DORY_GRAPH", "1") != "0"      # decode steps replay a recorded command list
+RPW = int(os.environ.get("KINDI_DORY_RPW", "4"))             # weight rows per work-group of the matrix-vector kernels
 TMAX_GEMV = 5               # products of up to this many tokens use the matrix-vector kernels
+
+
+def _off(buf, nbytes):
+    """the address nbytes into a card buffer or an address"""
+    if not nbytes:
+        return buf
+    return ze.Ptr(int(buf) + nbytes)
 
 
 def _softplus(x):
@@ -91,7 +100,7 @@ class Dory2(object):
             Lr["o"] = self._mat([b + "attn_output.weight"])
         else:
             Lr["in"] = self._mat([b + "attn_v.weight", b + "attn_k.weight", b + "attn_q.weight", b + "attn_gate.weight"])
-            Lr["a"], Lr["b"] = self._f32dev(b + "ssm_alpha.weight"), self._f32dev(b + "ssm_beta.weight")
+            Lr["ab"] = self.dev.to_dev(np.concatenate([self.g.f32(b + "ssm_alpha.weight"), self.g.f32(b + "ssm_beta.weight")]))   # a rows, then b rows
             Lr["cw"], Lr["A"], Lr["dtb"] = self._f32dev(b + "ssm_conv1d.weight"), self._f32dev(b + "ssm_a"), self._f32dev(b + "ssm_dt.bias")
             Lr["nw"] = self._f32dev(b + "ssm_norm.weight")
             Lr["out"] = self._mat([b + "ssm_out.weight"])
@@ -118,6 +127,9 @@ class Dory2(object):
         self.bt, self.eg = f(T * self.M * self.NV), f(T * self.NV)
         self.oraw, self.o = f(T * self.NV * self.DV), f(T * max(self.NV * self.DV, self.NH * self.HD))
         self.logits = f(self.tmax * self.V)
+        self.prm = d.alloc(64)                                             # prm[0]: the position of the first token of a call
+        self.graphs = {}
+        self.cl = d.imm
         self.S, self.cs, self.Kc, self.Vc = {}, {}, {}, {}
 
     # ---------------------------------------------------------------- per-K tables (host)
@@ -164,6 +176,7 @@ class Dory2(object):
     def reset(self, loops=None):
         d = self.dev
         if loops is not None and loops != self.loops:
+            self.graphs = {}
             for b in list(self.S.values()) + list(self.cs.values()) + list(self.Kc.values()) + list(self.Vc.values()):
                 d.free(b)
             self.S, self.cs, self.Kc, self.Vc = {}, {}, {}, {}
@@ -186,41 +199,47 @@ class Dory2(object):
         self.pos = 0
         self._tables(self.loops)
 
-    # ---------------------------------------------------------------- launches
+    # ---------------------------------------------------------------- launches (direct on the immediate list, or recorded into a graph)
+    def _l(self, kern, groups, local, *args):
+        kern.append(self.cl, groups, local, list(args))
+
     def _quant(self, x, T, K):
         nb = T * K // 256
-        self.kq.k_quant256(((nb + 3) // 4,), (64,), x, nb, self.xq, self.xs)
+        self._l(self.kq.k_quant256, ((nb + 3) // 4,), (64,), x, nb, self.xq, self.xs)
         if T > TMAX_GEMV:
             n32 = T * K // 32
-            self.kq.k_sx32(((n32 + 255) // 256,), (256,), self.xq, n32, self.sx)
+            self._l(self.kq.k_sx32, ((n32 + 255) // 256,), (256,), self.xq, n32, self.sx)
 
     def _mm(self, m, T, y, ystride, acc=0):
         """y [T][ystride] (+)= x . m^T for the quantized activations of _quant"""
         if T <= TMAX_GEMV:
-            m.append(self.dev.imm, T, self.xq, self.xs, y, ystride, acc)
+            m.append(self.cl, T, self.xq, self.xs, y, ystride, acc, RPW)
         else:
-            m.gemm(self.dev.imm, T, self.xq, self.xs, self.sx, y, ystride, acc)
+            m.gemm(self.cl, T, self.xq, self.xs, self.sx, y, ystride, acc)
 
     def _f32mm(self, W, R, K, X, XS, T, y, ystride, bias=None, acc=0):
-        self.k.k_f32mm(((R + 3) // 4, T), (64,), W, R, K, X, XS, T, y, ystride, bias, acc)
+        for t0 in range(0, T, 8):                       # 8 tokens share one read of the weights
+            n = min(8, T - t0)
+            self._l(self.k.k_f32mm, ((R + 3) // 4,), (64,), W, R, K, _off(X, 4 * t0 * XS), XS, n, _off(y, 4 * t0 * ystride), ystride,
+                    bias, acc)
 
     def _sublayer(self, p, k, T, cond):
-        L, H, k_ = self.L[p], self.H, self.k
+        L, H, k_, l = self.L[p], self.H, self.k, self._l
         kind = L["kind"]
         scale = shift = gate = ag = None
         if cond is not None:
             tb = cond
             scale, shift, gate, ag = tb, tb.at(4 * H), tb.at(8 * H), tb.at(12 * H)
-        k_.k_rmsfilm((T,), (16,), self.h, L["norm"], self.eps, H, scale, shift, self.xn)
+        l(k_.k_rmsfilm, (T,), (128,), self.h, L["norm"], self.eps, H, scale, shift, self.xn)
         if cond is not None:
             self._f32mm(L["adown"], self.rank, H, self.xn, H, T, self.dbuf, self.rank)
-            k_.k_mulvec(((T * self.rank + 255) // 256,), (256,), self.dbuf, ag, self.rank, T * self.rank)
+            l(k_.k_mulvec, ((T * self.rank + 255) // 256,), (256,), self.dbuf, ag, self.rank, T * self.rank)
             self._f32mm(L["aup"], H, self.rank, self.dbuf, self.rank, T, self.xn, H, None, 1)
         v = self.vlayer(p, k)
         if kind == "-":
             self._quant(self.xn, T, H)
             self._mm(L["up"], T, self.proj, self.F)
-            k_.k_relu2(((T * self.F + 255) // 256,), (256,), self.proj, T * self.F)
+            l(k_.k_relu2, ((T * self.F + 255) // 256,), (256,), self.proj, T * self.F)
             self._quant(self.proj, T, self.F)
             self._mm(L["down"], T, self.mix, H)
         elif kind == "*":
@@ -228,66 +247,91 @@ class Dory2(object):
             n5 = (self.NH + 2 * self.NKV) * self.HD
             self._mm(L["qkv"], T, self.proj, n5)
             nkv = self.NKV * self.HD
-            k_.k_kvstore(((T * nkv + 255) // 256,), (256,), self.proj, n5, self.NH * self.HD, self.NH * self.HD + nkv, self.Kc[v],
-                         self.Vc[v], self.pos, T, nkv)
-            k_.k_attn_nope((self.NH, T), (16,), self.proj, n5, self.Kc[v], self.Vc[v], self.pos, self.NH, self.NKV,
-                           1.0 / math.sqrt(self.HD), self.o)
+            l(k_.k_kvstore, ((T * nkv + 255) // 256,), (256,), self.proj, n5, self.NH * self.HD, self.NH * self.HD + nkv, self.Kc[v],
+              self.Vc[v], self.prm, T, nkv)
+            l(k_.k_attn_nope, (self.NH, T), (16,), self.proj, n5, self.Kc[v], self.Vc[v], self.prm, self.NH, self.NKV,
+              1.0 / math.sqrt(self.HD), self.o)
             self._quant(self.o, T, self.NH * self.HD)
             self._mm(L["o"], T, self.mix, H)
         else:
             self._quant(self.xn, T, H)
             self._mm(L["in"], T, self.proj, self.PS)
-            self._f32mm(L["a"], self.NV, H, self.xn, H, T, self.proj.at(4 * self.aoff), self.PS)
-            self._f32mm(L["b"], self.M * self.NV, H, self.xn, H, T, self.proj.at(4 * self.boff), self.PS)
+            self._f32mm(L["ab"], self.NV + self.M * self.NV, H, self.xn, H, T, self.proj.at(4 * self.aoff), self.PS)
             C, M, NK, NV = self.C, self.M, self.NK, self.NV
-            k_.k_dgp_conv(((C + 255) // 256,), (256,), self.proj, self.PS, C, T, self.cs[v], L["cw"], self.conv)
+            l(k_.k_dgp_conv, ((C + 255) // 256,), (256,), self.proj, self.PS, C, T, self.cs[v], L["cw"], self.conv)
             nu = T * (M + 1) * NK + T
-            k_.k_dgp_prep(((nu + 3) // 4,), (64,), self.conv, C, self.proj, self.PS, self.aoff, self.boff, L["A"], L["dtb"], M, NK, NV,
-                          T, self.qn, self.kn, self.bt, self.eg)
-            k_.k_dgp_scan((NV, self.DV // 16), (16,), self.conv, C, self.qn, self.kn, self.bt, self.eg, M, NK, NV, T, self.S[v],
-                          self.oraw)
-            k_.k_dgp_norm(((T * NK + 3) // 4,), (64,), self.oraw, self.proj, self.PS, self.zoff, L["nw"], self.eps, NK, NV, T, self.o)
+            l(k_.k_dgp_prep, ((nu + 3) // 4,), (64,), self.conv, C, self.proj, self.PS, self.aoff, self.boff, L["A"], L["dtb"], M, NK, NV,
+              T, self.qn, self.kn, self.bt, self.eg)
+            l(k_.k_dgp_scan, (NV, self.DV // 16), (16,), self.conv, C, self.qn, self.kn, self.bt, self.eg, M, NK, NV, T, self.S[v],
+              self.oraw)
+            l(k_.k_dgp_norm, ((T * NK + 3) // 4,), (64,), self.oraw, self.proj, self.PS, self.zoff, L["nw"], self.eps, NK, NV, T, self.o)
             self._quant(self.o, T, NV * self.DV)
             self._mm(L["out"], T, self.mix, H)
-        k_.k_resid(((T * H + 255) // 256,), (256,), self.h, self.mix, gate, H, T * H)
+        l(k_.k_resid, ((T * H + 255) // 256,), (256,), self.h, self.mix, gate, H, T * H)
 
-    def _chunk(self, ids, logits):
-        """T <= tmax tokens at positions self.pos ..; returns [T][V] logits (or None)"""
-        T, H, K, d, k_ = len(ids), self.H, self.loops, self.dev, self.k
+    def _body(self, T, mode):
+        """every launch of a call of T tokens, from the embedded rows in self.h to the logits (mode: True all rows, "last", False none)"""
+        H, K, d, l, k_ = self.H, self.loops, self.dev, self._l, self.k
         seam, sub = self._tables(K)
-        rows = np.empty((T, H), np.float32)
-        te = self.g.t["token_embd.weight"]
-        rb = H // 256 * KQ.BLOCK[te[1]]
-        raw = self.g.raw("token_embd.weight")
-        for i, t in enumerate(ids):
-            rows[i] = KQ.dequant(te[1], raw[t * rb:(t + 1) * rb], 1, H)[0]
-        d.upload(self.h, rows)
         for p in range(self.n_in):
             self._sublayer(p, 0, T, None)
-        d.copy(self.hin, self.h, 4 * T * H)
-        d.copy(self.state, self.h, 4 * T * H)
+        d.copy(self.hin, self.h, 4 * T * H, cl=self.cl)
+        d.copy(self.state, self.h, 4 * T * H, cl=self.cl)
         for k in range(K):
             es, eb, em, eg = seam[k]
-            k_.k_entry((T,), (16,), self.state, self.hin, self.entry_w, self.eps, H, 1 if k == 0 else 0, es, eb, em, self.loopin, self.h)
+            l(k_.k_entry, (T,), (128,), self.state, self.hin, self.entry_w, self.eps, H, 1 if k == 0 else 0, es, eb, em, self.loopin, self.h)
             for p in range(self.n_in, self.n_in + self.n_rec):
                 self._sublayer(p, k, T, sub[(p, k)])
             self._f32mm(self.su_w, H, H, self.loopin, H, T, self.bproj, H, self.su_b)
-            k_.k_blend(((T * H + 255) // 256,), (256,), self.state, self.h, self.bproj, self.alpha, eg, H, T * H)
-        d.copy(self.h, self.state, 4 * T * H)
+            l(k_.k_blend, ((T * H + 255) // 256,), (256,), self.state, self.h, self.bproj, self.alpha, eg, H, T * H)
+        d.copy(self.h, self.state, 4 * T * H, cl=self.cl)
         for p in range(self.n_in + self.n_rec, self.g.n_layer):
             self._sublayer(p, 0, T, sub[(p, K - 1)])
-        self.pos += T
-        if not logits:
-            return None
-        k_.k_rmsfilm((T,), (16,), self.h, self.out_norm, self.eps, H, None, None, self.xn)
-        if logits == "last":                       # the head on the last row only (generation)
+        if not mode:
+            return
+        l(k_.k_rmsfilm, (T,), (128,), self.h, self.out_norm, self.eps, H, None, None, self.xn)
+        if mode == "last":                          # the head on the last row only (generation)
             self._quant(self.xn.at(4 * (T - 1) * H), 1, H)
             T = 1
         else:
             self._quant(self.xn, T, H)
         self._mm(self.head, T, self.logits, self.V)
+
+    def _embed(self, ids):
+        ne, ty, off = self.g.t["token_embd.weight"]
+        rb = self.H // 256 * KQ.BLOCK[ty]
+        mm = self.g.mm
+        rows = np.empty((len(ids), self.H), np.float32)
+        for i, t in enumerate(ids):                     # (only the row's bytes: raw() would copy the whole 226 MB table)
+            rows[i] = KQ.dequant(ty, mm[off + t * rb:off + (t + 1) * rb], 1, self.H)[0]
+        return rows
+
+    def _chunk(self, ids, mode):
+        """T <= tmax tokens at positions self.pos ..; returns the logits ([T][V], or [1][V] for "last") or None"""
+        T, d = len(ids), self.dev
+        d.upload(self.h, self._embed(ids))
+        d.upload(self.prm, np.array([self.pos], np.int32))
+        if T == 1 and GRAPH:                       # a decode step: recorded once per loop count, replayed
+            key = (self.loops, mode)
+            g = self.graphs.get(key)
+            if g is None:
+                g = d.graph()
+                self.cl = g.cl
+                try:
+                    self._body(1, mode)
+                finally:
+                    self.cl = d.imm
+                g.end()
+                self.graphs[key] = g
+            g.run()
+        else:
+            self._body(T, mode)
+        self.pos += T
+        if not mode:
+            return None
+        n = T if mode is True else 1
         d.sync()
-        return d.download(self.logits, np.float32, T * self.V).reshape(T, self.V)
+        return d.download(self.logits, np.float32, n * self.V).reshape(n, self.V)
 
     def forward(self, ids, logits=True, progress=None):
         """the logits [len(ids), V] of ids at the next positions (state advances); logits="last": [1, V] of the last token only
@@ -298,8 +342,6 @@ class Dory2(object):
             c = ids[i:i + self.tmax]
             last = i + self.tmax >= n
             mode = logits if (logits is True or last) else False
-            if logits == "last" and not last:
-                mode = False
             out.append(self._chunk(c, mode))
             if progress:
                 progress(min(i + self.tmax, n))
