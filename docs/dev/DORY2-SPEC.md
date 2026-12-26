@@ -205,3 +205,7 @@ Redeploy after code changes: `git archive HEAD kindi` -> extract into `~/.kindi/
 - Prefill ~62 tok/s, compute-bound on the int8 GEMM.
 - `hot` quantization (`tools/dory2_quant.py --cond hot`) saves ~4 ms (6%) but worsens quality: KL vs bf16 0.064 -> 0.080, top-1 0.964 -> 0.893 on the golden set. Not the default; the engine accepts either file (`_wt`).
 - Remaining ideas: Q4_K for ffn_down/ssm_out/attn_output (~8 ms, quality cost), self-speculative decoding (K=1 draft; large effort).
+
+### 14.1 Long context (32k)
+
+Server defaults: ctx 32768, max output 16384 (same window as the Inkling unit). The attention kernel was serial over positions (24 work-groups per token: 4.4 tok/s at 3.8k context); it is now split over 32 position chunks plus a merge (`k_attn_part`/`k_attn_merge`). Measured K=2: decode 71 ms/token with an 8k context, prefill 61 tok/s at 1k and 50 tok/s at 8k. KV cache at 32k is about 2.4 GB (K=2, F32). A full 32k prompt takes roughly 11-12 minutes to prefill.

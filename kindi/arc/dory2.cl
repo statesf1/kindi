@@ -252,3 +252,46 @@ REQ kernel void k_attn_nope(global const float* P, int PS, global const float* K
     }
     for (int i = 0; i < 8; i++) out[((long)t * NH + h) * HD + 8 * l + i] = acc[i] / den;
 }
+
+/* long-context attention: the positions of each (head, token) are split over NS work-groups (partial online softmax), then merged */
+#define ATT_NS 32
+REQ kernel void k_attn_part(global const float* P, int PS, global const float* Kc, global const float* Vc, global const int* prm, int NH,
+                            int NKV, float scale, global float* part) {
+    const int h = get_group_id(0), t = get_group_id(1) / ATT_NS, sp = get_group_id(1) % ATT_NS, l = get_sub_group_local_id();
+    const int n = prm[0] + t + 1, chunk = (n + ATT_NS - 1) / ATT_NS, p0 = sp * chunk, p1 = min(n, p0 + chunk);
+    const int kvh = h / (NH / NKV), HD = 128;
+    float q[8], acc[8];
+    for (int i = 0; i < 8; i++) { q[i] = P[(long)t * PS + h * HD + 8 * l + i]; acc[i] = 0.f; }
+    float m = -INFINITY, den = 0.f;
+    for (int p = p0; p < p1; p++) {
+        global const float* k = Kc + ((long)p * NKV + kvh) * HD + 8 * l;
+        float sc = 0.f;
+        for (int i = 0; i < 8; i++) sc += q[i] * k[i];
+        sc = sub_group_reduce_add(sc) * scale;
+        const float mn = fmax(m, sc), a = exp(m - mn), w = exp(sc - mn);
+        global const float* v = Vc + ((long)p * NKV + kvh) * HD + 8 * l;
+        for (int i = 0; i < 8; i++) acc[i] = acc[i] * a + w * v[i];
+        den = den * a + w;
+        m = mn;
+    }
+    global float* o = part + (((long)t * NH + h) * ATT_NS + sp) * 132;
+    for (int i = 0; i < 8; i++) o[8 * l + i] = acc[i];
+    if (l == 0) { o[128] = m; o[129] = den; }
+}
+
+REQ kernel void k_attn_merge(global const float* part, int NH, global float* out) {
+    const int h = get_group_id(0), t = get_group_id(1), l = get_sub_group_local_id(), HD = 128;
+    global const float* b = part + ((long)t * NH + h) * ATT_NS * 132;
+    float m = -INFINITY;
+    for (int s = 0; s < ATT_NS; s++) m = fmax(m, b[s * 132 + 128]);
+    float acc[8], den = 0.f;
+    for (int i = 0; i < 8; i++) acc[i] = 0.f;
+    for (int s = 0; s < ATT_NS; s++) {
+        const float d = b[s * 132 + 129];
+        if (d == 0.f) continue;
+        const float w = exp(b[s * 132 + 128] - m);
+        den += d * w;
+        for (int i = 0; i < 8; i++) acc[i] += w * b[s * 132 + 8 * l + i];
+    }
+    for (int i = 0; i < 8; i++) out[((long)t * NH + h) * HD + 8 * l + i] = acc[i] / den;
+}

@@ -9,7 +9,7 @@ Target: NVIDIA Nemotron-Labs Dory 2.0 4B on an Intel Arc iGPU (tested: Arc 140T)
 | Write (decode), short context | 13-15 (65-70 ms/token) |
 | Read (prefill) | about 45-62 |
 
-Decode slows a lot at long context (4.4 tok/s was seen with a 3.8k-token prompt); not yet profiled.
+Context 32k, output up to 16k. Decode stays ~14 tok/s out to 8k context (split-position attention); prefill falls from 61 to 50 tok/s at 8k.
 
 ## 1. Prerequisites
 
@@ -44,7 +44,7 @@ export PYTHONPATH=$PWD
 export KINDI_ARC_CACHE=~/.kindi/arc-dory2/kernels
 export KINDI_ARC_BIN=~/.local/share/kindi/arc-bin/1.0.0
 export KINDI_DORY_MODEL=~/.kindi/arc-dory2/model/Dory2.0-4B-Q4_K_M.gguf
-export KINDI_CTX=4096 KINDI_DORY_LOOPS=2
+export KINDI_CTX=32768 KINDI_DORY_LOOPS=2
 ~/.kindi/arc-inkling/venv/bin/python -m kindi.arc.doryserve --host 127.0.0.1 --port 8116
 ```
 
@@ -66,7 +66,7 @@ Description=Kindi Dory 2.0 4B (looped GDP hybrid) on the Intel Arc engine (OpenA
 After=network-online.target
 [Service]
 WorkingDirectory=%h/.kindi/src-dory2
-Environment=KINDI_DORY_MODEL=%h/.kindi/arc-dory2/model/Dory2.0-4B-Q4_K_M.gguf KINDI_ARC_CACHE=%h/.kindi/arc-dory2/kernels PYTHONUNBUFFERED=1 KINDI_ARC_BIN=%h/.local/share/kindi/arc-bin/1.0.0 KINDI_CTX=4096 KINDI_DORY_LOOPS=2 PYTHONPATH=%h/.kindi/src-dory2
+Environment=KINDI_DORY_MODEL=%h/.kindi/arc-dory2/model/Dory2.0-4B-Q4_K_M.gguf KINDI_ARC_CACHE=%h/.kindi/arc-dory2/kernels PYTHONUNBUFFERED=1 KINDI_ARC_BIN=%h/.local/share/kindi/arc-bin/1.0.0 KINDI_CTX=32768 KINDI_DORY_LOOPS=2 PYTHONPATH=%h/.kindi/src-dory2
 ExecStart=%h/.kindi/arc-inkling/venv/bin/python -m kindi.arc.doryserve --host 127.0.0.1 --port 8116
 Restart=on-failure
 LimitNOFILE=65536
@@ -90,7 +90,7 @@ The Windows monitor lists any `kindi*.service` with `--port N` and checks `/heal
 | `KINDI_DORY_LOOPS` | recurrent loops 1-4 (default 2; 1 is inaccurate, 4 is slower) |
 | request `num_loops` | per-request override |
 | request `enable_thinking` | `false` skips reasoning; reasoning is returned in `reasoning_content` |
-| `KINDI_CTX` | context length |
+| `KINDI_CTX` | context length (default 32768; default max output 16384 tokens) |
 | `KINDI_DORY_RPW` | matrix-vector rows per work-group (default 2) |
 | `KINDI_DORY_GRAPH=0` | disable the decode command graph (debugging) |
 

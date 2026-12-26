@@ -1,7 +1,7 @@
 """An OpenAI-compatible server for Dory 2.0 on the Intel Arc engine (kindi/arc/dory2.py): the endpoints and /health fields the Kindi
 monitor and clients read, one conversation on the card.
 
-  python3 -m kindi.arc.doryserve --model MODEL.gguf [--host 127.0.0.1] [--port 8116] [--ctx 4096] [--loops 2]
+  python3 -m kindi.arc.doryserve --model MODEL.gguf [--host 127.0.0.1] [--port 8116] [--ctx 32768] [--loops 2]
 
   GET  /health               kindi version, model, device, ctx, loops, stats, busy / last request (the monitor's fields)
   GET  /v1/models
@@ -202,7 +202,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as ex:
             return self._send(400, {"error": {"message": "chat template: %s" % ex, "type": "invalid_request_error"}})
         ids = B.tok.encode(text)
-        max_new = int(req.get("max_tokens") or req.get("max_completion_tokens") or 1024)
+        max_new = int(req.get("max_tokens") or req.get("max_completion_tokens") or 16384)
         if len(ids) + 1 > B.ctx:
             return self._send(400, {"error": {"message": "prompt of %d tokens exceeds the context %d" % (len(ids), B.ctx),
                                               "type": "invalid_request_error"}})
@@ -305,7 +305,7 @@ def main(argv=None):
     ap.add_argument("--model", default=os.environ.get("KINDI_DORY_MODEL"))
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8116)
-    ap.add_argument("--ctx", type=int, default=int(os.environ.get("KINDI_CTX", "4096")))
+    ap.add_argument("--ctx", type=int, default=int(os.environ.get("KINDI_CTX", "32768")))
     ap.add_argument("--loops", type=int, default=int(os.environ.get("KINDI_DORY_LOOPS", "2")))
     ap.add_argument("--name", default="dory2-4b")
     a = ap.parse_args(argv)

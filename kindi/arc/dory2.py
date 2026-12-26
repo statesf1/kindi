@@ -25,6 +25,7 @@ from kindi.arc.qwen35 import Mat
 CL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dory2.cl")
 F32 = 0
 GRAPH = os.environ.get("KINDI_DORY_GRAPH", "1") != "0"      # decode steps replay a recorded command list
+ATT_NS = 32                                                    # position splits of the attention kernels (dory2.cl)
 RPW = int(os.environ.get("KINDI_DORY_RPW", "2"))             # weight rows per work-group of the matrix-vector kernels
 TMAX_GEMV = 5               # products of up to this many tokens use the matrix-vector kernels
 
@@ -128,6 +129,7 @@ class Dory2(object):
         self.xq, self.xs = d.alloc(T * wide), f(T * wide // 256)
         self.sx = f(T * wide // 32)
         self.dbuf = f(T * self.rank)
+        self.apart = f(self.tmax * self.NH * ATT_NS * 132)
         self.conv = f(T * self.C)
         self.qn, self.kn = f(T * self.NK * self.DK), f(T * self.M * self.NK * self.DK)
         self.bt, self.eg = f(T * self.M * self.NV), f(T * self.NV)
@@ -264,8 +266,9 @@ class Dory2(object):
             nkv = self.NKV * self.HD
             l(k_.k_kvstore, ((T * nkv + 255) // 256,), (256,), self.proj, n5, self.NH * self.HD, self.NH * self.HD + nkv, self.Kc[v],
               self.Vc[v], self.prm, T, nkv)
-            l(k_.k_attn_nope, (self.NH, T), (16,), self.proj, n5, self.Kc[v], self.Vc[v], self.prm, self.NH, self.NKV,
-              1.0 / math.sqrt(self.HD), self.o)
+            l(k_.k_attn_part, (self.NH, T * ATT_NS), (16,), self.proj, n5, self.Kc[v], self.Vc[v], self.prm, self.NH, self.NKV,
+              1.0 / math.sqrt(self.HD), self.apart)
+            l(k_.k_attn_merge, (self.NH, T), (16,), self.apart, self.NH, self.o)
             self._quant(self.o, T, self.NH * self.HD)
             self._mm(L["o"], T, self.mix, H)
         else:
