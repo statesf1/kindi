@@ -280,17 +280,30 @@ class Dory2(object):
         if not logits:
             return None
         k_.k_rmsfilm((T,), (16,), self.h, self.out_norm, self.eps, H, None, None, self.xn)
-        self._quant(self.xn, T, H)
+        if logits == "last":                       # the head on the last row only (generation)
+            self._quant(self.xn.at(4 * (T - 1) * H), 1, H)
+            T = 1
+        else:
+            self._quant(self.xn, T, H)
         self._mm(self.head, T, self.logits, self.V)
         d.sync()
         return d.download(self.logits, np.float32, T * self.V).reshape(T, self.V)
 
-    def forward(self, ids, logits=True):
-        """the logits [len(ids), V] of ids at the next positions (state advances)"""
+    def forward(self, ids, logits=True, progress=None):
+        """the logits [len(ids), V] of ids at the next positions (state advances); logits="last": [1, V] of the last token only
+        (the head is the costliest product of a prompt chunk); False: none. progress(n): tokens read so far, after each chunk"""
         assert self.pos + len(ids) <= self.ctx, "context"
-        out = []
-        for i in range(0, len(ids), self.tmax):
+        out, n = [], len(ids)
+        for i in range(0, n, self.tmax):
             c = ids[i:i + self.tmax]
-            out.append(self._chunk(c, logits))
+            last = i + self.tmax >= n
+            mode = logits if (logits is True or last) else False
+            if logits == "last" and not last:
+                mode = False
+            out.append(self._chunk(c, mode))
+            if progress:
+                progress(min(i + self.tmax, n))
         self.dev.sync()
-        return np.concatenate(out) if logits else None
+        if not logits:
+            return None
+        return np.concatenate([o for o in out if o is not None])
