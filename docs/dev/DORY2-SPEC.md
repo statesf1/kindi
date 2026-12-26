@@ -15,7 +15,7 @@ Everything here is the llama.cpp reading. Nothing is verified against the HF mod
 | hidden / vocab / ctx | 3072 / 131072 / 262144, untied lm_head, RMSNorm eps 1e-5 |
 | sublayers (`num_hidden_layers`) | 52 = 14 input + 24 recurrent + 14 output. Each entry of `layer_types` is ONE sublayer: `linear_attention` (M), `full_attention` (*), or `mlp` (-). A "layer" is a mixer or an MLP, not a block |
 | pattern | M,-,M,-,M,*,-,M,-,M,-,M,*,-, ... (6 attention sublayers, 23 GDP, 23 MLP) |
-| attention | 24 heads, 8 KV heads, head_dim 128, no bias, scale 1/sqrt(128); RoPE/position handling is NOT visible in dory2.cpp (build_attn is passed no rope) - check, likely NoPE |
+| attention | 24 heads, 8 KV heads, head_dim 128, no bias, scale 1/sqrt(128); NoPE (no positional embedding; confirmed in vLLM) |
 | MLP | up 3072->12288, ReLU^2, down 12288->3072 (no gate) |
 | GDP | Hv=96 value heads x Dv=32, Hk=8 key heads x Dk=64, conv kernel 4, m=3 Householder steps |
 | loops | `n_recurrent_loops`=4 (config default; README recommends 2), per-request 1..4 |
@@ -94,26 +94,43 @@ Per token, with y = rmsnorm'd input:
 |---|---|---|
 | GDN scan, DK/DV | hardcoded `DK 128, DV 128`, one work-group of DV lanes per head, state in registers | Dory is Dk=64, Dv=32: make DK/DV compile-time macros; 32 lanes per head x 96 heads (also fits a SIMD16 pair) |
 | m=3 Householder steps | single delta update per token | extend scan: decay once, loop 3 (k_i, v_i, b_i), emit o after the last. State stays in registers |
-| V-head -> K-head map | `hk = hv % NK` (Qwen "tile" order) | llama.cpp's repeat is **grouped** (`hk = hv / (Hv/Hk)`), because Dory's conversion does not retile. Must match the HF reference - verify |
-| q scaling | q * 1/sqrt(DK) in `k_gdn_prep` | llama.cpp's L2 norm only (scaling presumably inside build_delta_net); verify against reference |
+| V-head -> K-head map | `hk = hv % NK` (Qwen tile order) | grouped: `hk = hv // 12` (confirmed in vLLM + llama.cpp) |
+| q scaling | q * 1/sqrt(DK) | same rule, with DK=64 (confirmed) |
 | conv | `k_gdn_conv` for Qwen layout (q\|k\|v) | new layout v(m)\|k(m)\|q, C=11264, kernel 4 |
 | out gating/norm | `k_gdn_norm`: rms(o)*w*silu(z) | norm is per group of 384 over silu(z)*o (gate BEFORE norm, opposite of Qwen's order); new variant |
 | MLP | SwiGLU assumed | ReLU^2, 2 matrices |
-| attention | GQA with RoPE (Qwen) | 24/8x128, check RoPE vs NoPE |
+| attention | GQA with RoPE (Qwen) | NoPE, 24/8x128 (confirmed) |
 | conditioning math | none | small GEMVs (256->3072 x several per sublayer per loop) + cos/sin embedding; precompute c_k per request |
 | layer reuse / loops | none | one weight set executed K times with per-virtual-layer GDP state and KV |
 | `num_loops` request param | none | per-request, 1..4; cache keys must include it (KV differs by loop count) |
 Memory: 4B params -> ~8 GB BF16, ~2.3 GB Q4_K_M-class, fine for the 10 GB WSL limit. Decode at K loops runs (14+24K+14) sublayers, i.e. K=2 -> 76/52 of the
 unlooped depth, K=4 -> 124/52 = 2.4x per-token weight traffic.
 
-## 7. Open questions (resolve before kernel work)
-1. RoPE/NoPE for the 6 attention layers (dory2.cpp passes no rope; check vLLM fork + paper).
-2. Exact GDP decay/beta/q-scale and head-grouping semantics (read vLLM fork + `build_delta_net` in llama.cpp, then confirm with a CPU reference).
-3. Order of v/k/q in the conv input and exactly which delta step produces the output (llama.cpp says last).
-4. Tokenizer/chat template (`chat_template.jinja`, reasoning `<think>` handling, `enable_thinking`); tokenizer.json is GPT2-BPE-like in the converter.
-5. Whether weights can be quantized safely: the conditioning/adapter tensors are tiny - keep fp16/fp32; quantize only mixer/MLP/embedding.
-6. Self-speculation (`loop_draft`, draft_loops < K) is vLLM-only today; it needs separate state per draft loop count. Defer.
+## 7. Open questions
+RESOLVED from the vLLM fork (`fladhak/vllm@dory2-rebase-20261103`, `dory2.py` + `mamba/gdn/gated_delta_product.py`), which agrees with llama.cpp everywhere:
+1. Attention is **NoPE** (no positional embedding at all), scale 1/sqrt(128), causal GQA.
+2. q is scaled by `Dk^-0.5` = 1/8 (the FLA chunk kernels' `scale=k.shape[-1]**-0.5`); k and q are L2-normalized (eps 1e-6) first. Decay applies on the
+   token's FIRST sub-step (g=[g,0,0]); the query reads the state after the LAST sub-step. beta_i = sigmoid(b_i), g = -exp(A_log)*softplus(a+dt_bias).
+3. Value head h uses key group `h // (Hv/Hk)` (grouped, contiguous - NOT Qwen's `h % Hk` tile order). Kindi's `hk = hv % NK` must change.
+4. Conv channel order is v_0..v_{m-1}, k_0..k_{m-1}, q. Output norm is a grouped RMSNorm with `norm_before_gate=False`, i.e. rmsnorm(o * silu(z)) per
+   group of value_dim/Hk = 384 channels, eps = rms_norm_eps, times `mixer.norm.weight`.
+5. Loop conditioning/seam/state_update match the llama.cpp graph exactly. The vLLM `Dory2Attention` additionally shows how `last_loop` KV works
+   when tokens in a batch have different loop counts (a per-token stash) - irrelevant for single-request Kindi.
+STILL OPEN:
+6. Chat template / reasoning handling (`chat_template.jinja`, `enable_thinking`); tokenizer.json is GPT2-style BPE.
+7. Quantization: keep conditioning/adapter/seam tensors fp16/fp32, quantize mixer/MLP/embedding only; measure the loop-error amplification (errors recur K times).
+8. Self-speculation (`loop_draft`, draft_loops < K) is vLLM-only; defer.
 
 ## 8. Plan deltas from the earlier feasibility
 - Effort is higher than first thought: conditioning, the loop seam, state_update and adapters are extra machinery beyond "looped layers + DeltaProduct". Still feasible; the llama.cpp graph is only 328 lines and is a precise spec.
 - Next: step 2 (CPU/NumPy reference of the above, checked on the 4B weights against the GGUF in llama.cpp if buildable, or against the vLLM fork).
+
+## 9. Step 2 status: CPU reference (2026-12-25)
+`tools/dory2_ref.py` (torch, fp32 activations, bf16 weights from `C:\Users\fossj1\Downloads\dory2-bf16`) implements section 3-4 verbatim and runs on the real weights.
+- Greedy decode is coherent: "What is the capital of France?" -> "The capital of France is Paris." (K=2, no-think). ~8-10 s/token (no cache, 28-token prompt).
+- Loop count matters as the model card says: "17*23" gives 491 at K=1 (wrong) and 391 at K=4 (right).
+- No HF modeling code exists to diff against, so this is validated by behavior only (and by agreeing with two independent upstream implementations on every point read). Bit-level
+  checks against llama.cpp/vLLM outputs have not been done.
+- Per-sublayer dump (`--dump`): `ref_k2_france.pt` next to the weights holds ids, logits and every sublayer output for K=2 - the golden file for Arc kernel checks.
+- Environment gotcha: `tokenizers` 0.19.1 cannot parse this tokenizer.json (merges are `[a,b]` lists); the tool loads `tokenizer_compat.json` (merges joined as `"a b"`) if present
+  in the model dir. Chat template renders with jinja2 (needs `tools=[]`); no-think appends `<think></think>` to the prompt.
