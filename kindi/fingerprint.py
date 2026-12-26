@@ -410,6 +410,8 @@ ENGINES = {
                "card": {"*": {0, 8, 10, 11, 12, 13, 14, 20, 23, 30}}, "cpu": None},
     "dsv41": {"what": "Kindi DeepSeek engine (dense on the card, MXFP4 experts on the CPU, dsv41_cpu.c)",
               "card": {"experts": {39}, "*": {0, 1, 8, 30, 43}}, "cpu": {"experts": {39}}},
+    "dory2": {"what": "Kindi Dory 2.0 engine (kindi/arc/dory2*.py: looped gated DeltaProduct hybrid; files from tools/dory2_quant.py)",
+              "card": {"*": {0, 12, 14}}, "cpu": None},
     "inkling2": {"what": "Kindi Inkling 2 engine (looped MoE; other quants: python3 -m kindi.inkling2_quant first)",
                  "card": {"*": {0, 2, 8, 13, 30, 40, 116, 117}}, "cpu": {"*": {0, 2, 8, 13, 30, 40, 116, 117}}},
 }
@@ -489,6 +491,9 @@ FAMILIES = [
     dict(id="inkling2", name="Inkling 2 Mini (looped MoE)", engine="inkling2", arch="inkling2_loop",
          test=lambda fp: True,
          cards=["CPU, hybrid or full-VRAM CUDA (served on a GTX 1080 8 GB); experimental"]),
+    dict(id="dory2", name="NVIDIA Nemotron Labs Dory 2.0 4B (looped gated DeltaProduct hybrid)", engine="dory2", arch="dory2",
+         test=lambda fp: True,
+         cards=["Intel Arc 140T (0x7d51) in WSL2: in progress (loader and quantizer done, engine not yet)"]),
     dict(id="nemotron-lightning", name="Nemotron 3.5 Lightning 30B-A3B ternary (nemotron_h_moe)", engine="lightning",
          arch="nemotron_h_moe", test=lambda fp: True,
          cards=["one 10 GB card holds all of it (RTX 3080; RTX 2060 12 GB); 6-8 GB cards keep the least used "

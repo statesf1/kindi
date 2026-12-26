@@ -24,12 +24,13 @@ def l2n(x, eps=1e-6):
 
 
 class Dory2:
-    def __init__(self, d):
+    def __init__(self, d=None, W=None, cfg=None):
+        """d: HF directory (bf16 safetensors), or W {HF name: tensor} + cfg (e.g. kindi.arc.dory2_load.Dory2Gguf.hf_weights/hf_config)"""
         self.d = d
-        c = self.cfg = json.load(open(os.path.join(d, "config.json")))
+        c = self.cfg = cfg if cfg is not None else json.load(open(os.path.join(d, "config.json")))
         self.eps = c["rms_norm_eps"]
-        self.W = {}
-        for f in sorted(os.listdir(d)):
+        self.W = W if W is not None else {}
+        for f in sorted(os.listdir(d)) if W is None else []:
             if f.endswith(".safetensors"):
                 with safe_open(os.path.join(d, f), "pt") as s:
                     for k in s.keys():

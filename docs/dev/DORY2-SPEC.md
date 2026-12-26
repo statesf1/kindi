@@ -134,3 +134,17 @@ STILL OPEN:
 - Per-sublayer dump (`--dump`): `ref_k2_france.pt` next to the weights holds ids, logits and every sublayer output for K=2 - the golden file for Arc kernel checks.
 - Environment gotcha: `tokenizers` 0.19.1 cannot parse this tokenizer.json (merges are `[a,b]` lists); the tool loads `tokenizer_compat.json` (merges joined as `"a b"`) if present
   in the model dir. Chat template renders with jinja2 (needs `tools=[]`); no-think appends `<think></think>` to the prompt.
+
+## 10. Step 3 status: quantizer, loader, family entry (2026-12-25)
+- `tools/dory2_quant.py HF_DIR OUT.gguf [--profile q4km|q6k] [--cond f32|q6k]`: HF safetensors -> GGUF arch `dory2` (llama.cpp nemotron-academia tensor/KV names), own GGUF writer,
+  torch Q4_K (ggml `make_qkx2_quants`-style search) and Q6_K quantizers in the exact block layouts of `kindi/arc/kquant.py` (`--selftest` round-trips them through `KQ.dequant`).
+  q4km profile: Q6_K for ffn_down / ssm_out / attn_output / lm_head, Q4_K for the other big matrices (embedding included); F32 for norms, conv, alpha/beta, `A_log` (stored as `-exp`),
+  and all conditioning/seam/adapter tensors (they recur K times; ~0.6 GB). Output 3.39 GB (587 F32 / 134 Q4_K / 53 Q6_K tensors), 332 s on this host.
+  `tokenizer.ggml.pre` is `dory2` (made-up: llama.cpp would not know it; NVIDIA's own GGUF is the llama.cpp-compatible file). The chat template is embedded.
+- `kindi/arc/dory2_load.py`: `Dory2Gguf` reads hparams/pattern/tensor table, serves fp32 (`f32`), Arc K-quant planes (`planes`), an HF-style config and the HF-named dequantized weight dict.
+- `tools/dory2_gguf_check.py MODEL.gguf HF_DIR --golden ref_k2_france.pt`: runs the CPU reference on the dequantized GGUF. Result for Dory2.0-4B-Q4_K_M.gguf:
+  top-1 agreement with the bf16 logits 96.4 % over the 28-token golden prompt, mean KL 0.062 (max 0.53), logit cosine 0.988; greedy answers correct at K=2 and K=4
+  ("391", "The capital of France is Paris."). KL is on the high side for Q4_K_M (loops amplify error); try `--profile q6k` or Q6_K for the recurrent attn/GDP projections if text quality suffers.
+- `kindi/fingerprint.py`: `dory2` FAMILIES entry + ENGINES kernel table (card: F32/Q4_K/Q6_K); `kindi/families.json`: `dory2` variant made from that file (kindi plan classifies it, no kernel gaps).
+  The `reference` is null and the `gate` text says it is a Kindi-made file, not a release file.
+- Not done: the Arc engine itself (GDP m-step kernel, loop forward, state/KV, service). Engine is step 4-5.
