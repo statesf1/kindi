@@ -25,7 +25,7 @@ from kindi.arc.qwen35 import Mat
 CL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dory2.cl")
 F32 = 0
 GRAPH = os.environ.get("KINDI_DORY_GRAPH", "1") != "0"      # decode steps replay a recorded command list
-RPW = int(os.environ.get("KINDI_DORY_RPW", "4"))             # weight rows per work-group of the matrix-vector kernels
+RPW = int(os.environ.get("KINDI_DORY_RPW", "2"))             # weight rows per work-group of the matrix-vector kernels
 TMAX_GEMV = 5               # products of up to this many tokens use the matrix-vector kernels
 
 
@@ -66,7 +66,7 @@ class Dory2(object):
         self.L = [self._layer(p) for p in range(n_phys)]
         self.out_norm = self._f32dev("output_norm.weight")
         self.head = self._mat(["output.weight"])
-        self.su_w, self.su_b = self._f32dev("state_update.weight"), self._f32dev("state_update.bias")
+        self.su_w, self.su_b = self._wt("state_update.weight"), self._f32dev("state_update.bias")
         self.alpha = dev.to_dev(_softplus(g.f32("state_alpha.weight")))
         self.entry_w = self._f32dev("loop_entry_norm.weight")
         self._host = {n: g.f32(n) for n in ("loop_cond_up.weight", "loop_cond_up.bias", "loop_cond_down.weight",
@@ -82,6 +82,12 @@ class Dory2(object):
     # ---------------------------------------------------------------- loading
     def _f32dev(self, name):
         return self.dev.to_dev(self.g.f32(name).reshape(-1))
+
+    def _wt(self, name):
+        """F32 device vector, or a quantized Mat when the GGUF stores the tensor as Q6_K"""
+        if self.g.type(name) == KQ.Q6_K:
+            return self._mat([name])
+        return self._f32dev(name)
 
     def _mat(self, names):
         g = self.g
@@ -108,7 +114,7 @@ class Dory2(object):
             Lr["cond"] = {n: self.g.f32(b + n) for n in ("loop_gamma.weight", "loop_gamma.bias", "loop_beta.weight", "loop_beta.bias",
                                                          "loop_gate.weight", "loop_gate.bias", "loop_adapter_gate.weight",
                                                          "loop_adapter_gate.bias")}
-            Lr["adown"], Lr["aup"] = self._f32dev(b + "loop_adapter_down.weight"), self._f32dev(b + "loop_adapter_up.weight")
+            Lr["adown"], Lr["aup"] = self._wt(b + "loop_adapter_down.weight"), self._wt(b + "loop_adapter_up.weight")
         return Lr
 
     def _buffers(self):
@@ -223,6 +229,15 @@ class Dory2(object):
             self._l(self.k.k_f32mm, ((R + 3) // 4,), (64,), W, R, K, _off(X, 4 * t0 * XS), XS, n, _off(y, 4 * t0 * ystride), ystride,
                     bias, acc)
 
+    def _wmm(self, W, R, K, X, XS, T, y, ystride, bias=None, acc=0):
+        """_f32mm for F32 weights; quantized activations + GEMV/GEMM for Mat weights"""
+        if not isinstance(W, Mat):
+            return self._f32mm(W, R, K, X, XS, T, y, ystride, bias, acc)
+        self._quant(X, T, K)
+        self._mm(W, T, y, ystride, acc)
+        if bias is not None:
+            self._l(self.k.k_addbias, ((T * R + 255) // 256,), (256,), y, bias, R, T * R)
+
     def _sublayer(self, p, k, T, cond):
         L, H, k_, l = self.L[p], self.H, self.k, self._l
         kind = L["kind"]
@@ -232,9 +247,9 @@ class Dory2(object):
             scale, shift, gate, ag = tb, tb.at(4 * H), tb.at(8 * H), tb.at(12 * H)
         l(k_.k_rmsfilm, (T,), (128,), self.h, L["norm"], self.eps, H, scale, shift, self.xn)
         if cond is not None:
-            self._f32mm(L["adown"], self.rank, H, self.xn, H, T, self.dbuf, self.rank)
+            self._wmm(L["adown"], self.rank, H, self.xn, H, T, self.dbuf, self.rank)
             l(k_.k_mulvec, ((T * self.rank + 255) // 256,), (256,), self.dbuf, ag, self.rank, T * self.rank)
-            self._f32mm(L["aup"], H, self.rank, self.dbuf, self.rank, T, self.xn, H, None, 1)
+            self._wmm(L["aup"], H, self.rank, self.dbuf, self.rank, T, self.xn, H, None, 1)
         v = self.vlayer(p, k)
         if kind == "-":
             self._quant(self.xn, T, H)
@@ -282,7 +297,7 @@ class Dory2(object):
             l(k_.k_entry, (T,), (128,), self.state, self.hin, self.entry_w, self.eps, H, 1 if k == 0 else 0, es, eb, em, self.loopin, self.h)
             for p in range(self.n_in, self.n_in + self.n_rec):
                 self._sublayer(p, k, T, sub[(p, k)])
-            self._f32mm(self.su_w, H, H, self.loopin, H, T, self.bproj, H, self.su_b)
+            self._wmm(self.su_w, H, H, self.loopin, H, T, self.bproj, H, self.su_b)
             l(k_.k_blend, ((T * H + 255) // 256,), (256,), self.state, self.h, self.bproj, self.alpha, eg, H, T * H)
         d.copy(self.h, self.state, 4 * T * H, cl=self.cl)
         for p in range(self.n_in + self.n_rec, self.g.n_layer):

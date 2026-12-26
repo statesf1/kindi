@@ -3,7 +3,7 @@
 Q4_K/Q6_K use the exact block layouts of kindi/arc/kquant.py (the Arc kernels' format); tensors that are not big matrices stay F32.
 Self-contained GGUF writer (no gguf-py needed).
 
-  python -I tools/dory2_quant.py HF_DIR OUT.gguf [--profile q4km|q6k] [--cond f32|q6k] [--limit-tensors N]
+  python -I tools/dory2_quant.py HF_DIR OUT.gguf [--profile q4km|q6k] [--cond f32|hot|q6k] [--limit-tensors N]
   python -I tools/dory2_quant.py --selftest
 """
 import argparse, json, os, re, struct, sys, time
@@ -219,6 +219,8 @@ def plan(name, shape, profile, cond):
     if shape[1] % 256:
         return F32
     if stem.startswith("loop_") or stem.startswith("state_"):
+        if cond == "hot" and stem in ("loop_adapter_up", "loop_adapter_down", "state_update"):
+            return Q6_K        # the products every token reads (adapters 6.3 MB per sublayer, state_update 38 MB): the rest is host-side tables
         return Q6_K if cond == "q6k" and stem not in ("loop_cond_up", "loop_cond_down") else F32
     if stem in ("ssm_alpha", "ssm_beta", "ssm_conv1d"):
         return F32
@@ -332,7 +334,7 @@ def selftest():
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("hf", nargs="?"); ap.add_argument("out", nargs="?")
-    ap.add_argument("--profile", default="q4km", choices=["q4km", "q6k"]); ap.add_argument("--cond", default="f32", choices=["f32", "q6k"])
+    ap.add_argument("--profile", default="q4km", choices=["q4km", "q6k"]); ap.add_argument("--cond", default="f32", choices=["f32", "q6k", "hot"])
     ap.add_argument("--limit-tensors", type=int); ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
     if a.selftest:

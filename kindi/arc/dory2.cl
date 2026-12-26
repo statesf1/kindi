@@ -175,6 +175,11 @@ kernel void k_resid(global float* h, global const float* y, global const float* 
     if (i < n) h[i] += y[i] * (gate ? gate[i % H] : 1.f);
 }
 
+kernel void k_addbias(global float* x, global const float* b, int H, int n) {
+    const int i = get_global_id(0);
+    if (i < n) x[i] += b[i % H];
+}
+
 kernel void k_relu2(global float* x, int n) {
     const int i = get_global_id(0);
     if (i < n) { const float v = fmax(x[i], 0.f); x[i] = v * v; }

@@ -191,3 +191,17 @@ known port answers `/health` with a `kindi` version (8116 is in its Arc range 81
 - Deployment in the Kindi distro: `~/.kindi/src-dory2` (git archive of this branch), model at `~/.kindi/arc-dory2/model/`, unit `kindi-arc-dory2.service` (port 8116, ctx 4096, 2 loops,
   python of the arc-inkling venv; NOT enabled at boot; start it from the monitor or `systemctl --user start kindi-arc-dory2` after stopping Inkling / Bonsai: memory).
 Redeploy after code changes: `git archive HEAD kindi` -> extract into `~/.kindi/src-dory2`, restart the unit.
+
+## 14. Speed work (decode, Arc 140T, K=2)
+
+| step | decode ms/token |
+|---|---|
+| first engine | 180-210 |
+| decode command graph + vector `k_f32mm` + embedding-row fix | 60-72 |
+| `KINDI_DORY_RPW=2` (rows per work-group in GEMV; default now 2) | ~65 GPU |
+| `--cond hot` GGUF (adapters + state_update in Q6_K) | ~62 GPU |
+
+- Per-token GPU time (K=2, ~870 launches): Q6_K GEMV 26 ms, Q4_K GEMV 26 ms, F32 matmuls 12 ms (2.5 ms with `hot`), the rest <8 ms. Graph launch gap is ~1-1.8 us, so fusing small kernels buys little; GEMV runs at ~77 GB/s.
+- Prefill ~62 tok/s, compute-bound on the int8 GEMM.
+- `hot` quantization (`tools/dory2_quant.py --cond hot`) saves ~4 ms (6%) but worsens quality: KL vs bf16 0.064 -> 0.080, top-1 0.964 -> 0.893 on the golden set. Not the default; the engine accepts either file (`_wt`).
+- Remaining ideas: Q4_K for ffn_down/ssm_out/attn_output (~8 ms, quality cost), self-speculative decoding (K=1 draft; large effort).
