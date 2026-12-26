@@ -120,3 +120,115 @@ REQ kernel void k_dgp_norm(global const float* O, global const float* P, int PS,
     global float* out = Out + (long)t * NV * DV + g * G;
     for (int e = l; e < G; e += SGS) out[e] = o[e] * silu(z[e]) * r * nw[g * G + e];
 }
+
+/* ---------------------------------------------------------------- the rest of the Dory 2.0 forward pass (correctness-first kernels) */
+
+/* y = rmsnorm(h) * w [* scale + shift]; one sub-group per token, H values strided over the lanes. scale / shift: [H] vectors or NULL */
+REQ kernel void k_rmsfilm(global const float* h, global const float* w, float eps, int H, global const float* scale,
+                          global const float* shift, global float* y) {
+    const int t = get_group_id(0) * (get_local_size(0) / SGS) + get_sub_group_id(), l = get_sub_group_local_id();
+    global const float* r = h + (long)t * H;
+    float ss = 0.f;
+    for (int i = l; i < H; i += SGS) ss += r[i] * r[i];
+    ss = sub_group_reduce_add(ss);
+    const float s = rsqrt(ss / (float)H + eps);
+    for (int i = l; i < H; i += SGS) {
+        float v = r[i] * s * w[i];
+        if (scale) v = v * scale[i] + shift[i];
+        y[(long)t * H + i] = v;
+    }
+}
+
+/* loop entry: lin = state + hin (-> loopin); cur = lin (first loop) or rmsnorm(lin) * w * scale + shift + hin * mix */
+REQ kernel void k_entry(global const float* state, global const float* hin, global const float* w, float eps, int H, int first,
+                        global const float* scale, global const float* shift, global const float* mix, global float* loopin,
+                        global float* cur) {
+    const int t = get_group_id(0) * (get_local_size(0) / SGS) + get_sub_group_id(), l = get_sub_group_local_id();
+    const long b = (long)t * H;
+    float ss = 0.f;
+    for (int i = l; i < H; i += SGS) { const float v = state[b + i] + hin[b + i]; loopin[b + i] = v; ss += v * v; }
+    ss = sub_group_reduce_add(ss);
+    const float s = rsqrt(ss / (float)H + eps);
+    for (int i = l; i < H; i += SGS) {
+        const float v = loopin[b + i];
+        cur[b + i] = first ? v : v * s * w[i] * scale[i] + shift[i] + (mix ? hin[b + i] * mix[i] : 0.f);
+    }
+}
+
+/* loop exit: bproj = state_update(loopin) (+ bias); beta = sigmoid(bproj) * alpha; new = state + beta (cur - state);
+   state = state + (new - state) * gate */
+kernel void k_blend(global float* state, global const float* cur, global const float* bproj, global const float* alpha,
+                    global const float* gate, int H, int n) {
+    const int i = get_global_id(0);
+    if (i >= n) return;
+    const int c = i % H;
+    const float s = state[i], beta = 1.f / (1.f + exp(-bproj[i])) * alpha[c];
+    const float nw = s + beta * (cur[i] - s);
+    state[i] = s + (nw - s) * gate[c];
+}
+
+/* h += y * gate (gate [H] or NULL) */
+kernel void k_resid(global float* h, global const float* y, global const float* gate, int H, int n) {
+    const int i = get_global_id(0);
+    if (i < n) h[i] += y[i] * (gate ? gate[i % H] : 1.f);
+}
+
+kernel void k_relu2(global float* x, int n) {
+    const int i = get_global_id(0);
+    if (i < n) { const float v = fmax(x[i], 0.f); x[i] = v * v; }
+}
+
+/* x [.][R] *= vec [R] */
+kernel void k_mulvec(global float* x, global const float* vec, int R, int n) {
+    const int i = get_global_id(0);
+    if (i < n) x[i] *= vec[i % R];
+}
+
+/* y [T][ystride] (columns 0 .. R-1 from the pointer) = X [T][XS] . W [R][K]^T (+ bias [R]) (acc: += ); one sub-group per output */
+REQ kernel void k_f32mm(global const float* W, int R, int K, global const float* X, int XS, int T, global float* y,
+                        int ystride, global const float* bias, int acc) {
+    const int row = get_group_id(0) * (get_local_size(0) / SGS) + get_sub_group_id(), t = get_group_id(1);
+    if (row >= R) return;
+    const int l = get_sub_group_local_id();
+    global const float* w = W + (long)row * K;
+    global const float* x = X + (long)t * XS;
+    float s = 0.f;
+    for (int k = l; k < K; k += SGS) s += w[k] * x[k];
+    s = sub_group_reduce_add(s);
+    if (l == 0) {
+        global float* o = y + (long)t * ystride + row;
+        const float v = s + (bias ? bias[row] : 0.f);
+        *o = acc ? *o + v : v;
+    }
+}
+
+/* the K and V rows of tokens 0 .. T-1 of P [T][PS] (columns koff, voff; n = NKV * HD each) into the caches at position pos0 + t */
+kernel void k_kvstore(global const float* P, int PS, int koff, int voff, global float* Kc, global float* Vc, int pos0, int T, int n) {
+    const int i = get_global_id(0);
+    if (i >= T * n) return;
+    const int t = i / n, c = i % n;
+    Kc[(long)(pos0 + t) * n + c] = P[(long)t * PS + koff + c];
+    Vc[(long)(pos0 + t) * n + c] = P[(long)t * PS + voff + c];
+}
+
+/* causal GQA attention without positions: one sub-group per (head, token); 8 of the 128 dims per lane, online softmax */
+REQ kernel void k_attn_nope(global const float* P, int PS, global const float* Kc, global const float* Vc, int pos0, int NH,
+                            int NKV, float scale, global float* out) {
+    const int h = get_group_id(0), t = get_group_id(1), l = get_sub_group_local_id();
+    const int kvh = h / (NH / NKV), HD = 128;
+    float q[8], acc[8];
+    for (int i = 0; i < 8; i++) { q[i] = P[(long)t * PS + h * HD + 8 * l + i]; acc[i] = 0.f; }
+    float m = -INFINITY, den = 0.f;
+    for (int p = 0; p <= pos0 + t; p++) {
+        global const float* k = Kc + ((long)p * NKV + kvh) * HD + 8 * l;
+        float s = 0.f;
+        for (int i = 0; i < 8; i++) s += q[i] * k[i];
+        s = sub_group_reduce_add(s) * scale;
+        const float mn = fmax(m, s), a = exp(m - mn), w = exp(s - mn);
+        global const float* v = Vc + ((long)p * NKV + kvh) * HD + 8 * l;
+        for (int i = 0; i < 8; i++) acc[i] = acc[i] * a + w * v[i];
+        den = den * a + w;
+        m = mn;
+    }
+    for (int i = 0; i < 8; i++) out[((long)t * NH + h) * HD + 8 * l + i] = acc[i] / den;
+}

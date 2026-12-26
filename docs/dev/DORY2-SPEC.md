@@ -83,8 +83,8 @@ Per token, with y = rmsnorm'd input:
 
 ## 5. State and cache
 - Block composition: input 6 GDP / 2 attn / 6 MLP; recurrent 11 GDP / 3 attn / 10 MLP; output 6 GDP / 1 attn / 7 MLP.
-- GDP recurrent state per virtual layer: S 96x64x32 fp32 = 192 KiB, conv state 3 x 11264 x 4 B = 132 KiB. **State is per loop** (virtual layer),
-  not shared. Virtual GDP layers = 6 + 11K + 6 (K=4: 56) -> ~18 MiB per sequence at K=4. Small.
+- GDP recurrent state per virtual layer: S 96x64x32 fp32 = 768 KiB (an earlier draft said 192 KiB: that is the element count in K), conv state 3 x 11264 x 4 B = 132 KiB. **State is per loop** (virtual layer),
+  not shared. Virtual GDP layers = 6 + 11K + 6 (K=4: 56) -> ~49 MiB per sequence at K=4. Still small.
 - Attention KV: `per_loop` (default; each recurrent attention sublayer keeps a separate KV per loop: 3 x K caches) vs `last_loop`
   (3 caches, holding the final loop's K/V only - llama.cpp maps cache_layer to the physical layer). KV is 8 heads x 128 x 2 x 2 B = 4 KiB/token/attn layer (fp16).
   Total attention caches: 3 (in/out) + 3K -> K=4: 15 caches = 60 KiB/token (~15 GiB at 256K), last_loop: 6 caches = 24 KiB/token. Use a short ctx on the 140T.
@@ -161,3 +161,21 @@ one-token-at-a-time path (state carried across launches) matches the full-sequen
 Timing per GDP layer: T=1 59 us (conv 15, prep 19, scan 23, norm 28 - launch-bound), T=28 233 us, T=256 2.9 ms (scan 2.8 ms: the token loop is sequential; a chunked
 form is the later speed work). At K=2 a token runs 6+11*2+6 = 34 GDP layers = about 2 ms of GDP kernels.
 Not done: history snapshots for speculative rollback (Sh), the engine around the kernels (step 5).
+
+## 12. Step 5 status: the engine, checked against the golden logits (2026-12-25)
+`kindi/arc/dory2.py` (class `Dory2`) + the rest of `dory2.cl` (rmsnorm+FiLM, loop entry, state blend, residual+gate, ReLU^2, F32 GEMM, K/V store, NoPE attention):
+the whole forward pass on the card, as direct launches (correctness first, no command lists). Weights: Q4_K/Q6_K via the existing `Mat` GEMV/GEMM, F32 for adapters,
+state_update, alpha/beta (kept F32). Loop conditioning (c_k, every sublayer's scale/shift/gate/adapter gate, seam vectors) is computed on the host once per K and kept on the card.
+GDP state and attention K/V are per virtual layer (per_loop mode); `reset(loops)` picks K. `kindi/arc/dory2run.py MODEL.gguf golden.npz --loops K [--generate N]` runs the check
+(golden.npz = `tools/dory2_gguf_logits.py` output + `ref_k2_france.pt`, exported to numpy; the Kindi WSL distro has no torch).
+Results on the Arc 140T (28-token golden prompt), engine logits vs the CPU reference on the same GGUF (differences = int8 activations in the card's products):
+| K | top-1 agree | mean KL | max KL |
+|---|---|---|---|
+| 1 | 0.929 | 0.0109 | 0.095 |
+| 2 | 0.929 | 0.0060 | 0.023 |
+| 4 | 0.929 | 0.0064 | 0.022 |
+vs the bf16 golden at K=2: top-1 0.893, mean KL 0.067 (the quantized file alone is 0.062 on the CPU). Prompt split 20 + 8 single-token decode steps vs one prefill: top-1 1.000, mean KL 0.0035.
+Greedy generation (K=2) reproduces the CPU reference text exactly: ids 1784 8961 1307 5498 1395 6993 1046 11 = "The capital of France is Paris.<|im_end|>".
+Speed (not optimized): prefill 28 tokens 2.7 s, decode about 180-210 ms/token at K=2; load 62 s, 2.9 GB on the card. Known costs: F32 adapters (~390 MB read per token at K=2),
+the 37 MB F32 state_update, direct launches, the sequential GDP scan, the naive attention kernel.
+Not done: speed work, service/API (`kindi serve` wiring, chat template, `num_loops` request field, prompt cache keyed by loop count), `last_loop` KV mode, self-speculation.
