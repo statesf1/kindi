@@ -74,6 +74,9 @@ class Dory2:
         return lin(o.transpose(0, 1).reshape(T, H * D), self.w(p + "o_proj.weight"))
 
     def gdp(self, p, y):
+        return lin(self.gdp_pre(p, y), self.w(p + "out_proj.weight"))
+
+    def gdp_pre(self, p, y, S0=None, cs0=None, ret_state=False):
         T = y.shape[0]; m, hv, dv, hk, dk = self.m, self.hv, self.dv, self.hk, self.dk
         kd, vd = hk * dk, hv * dv
         q = lin(y, self.w(p + "q_proj.weight"))
@@ -85,7 +88,7 @@ class Dory2:
         x = torch.cat([v, k, q], -1)                                  # [T, m*vd + (m+1)*kd], order v_0..,k_0..,q
         cw = self.w(p + "conv1d.weight").float().reshape(x.shape[1], -1)   # [C, 4]
         K = cw.shape[1]
-        xp = F.pad(x.t(), (K - 1, 0))                                  # [C, T+K-1]
+        xp = F.pad(x.t(), (K - 1, 0)) if cs0 is None else torch.cat([cs0.t(), x.t()], 1)   # [C, T+K-1]; cs0 [K-1, C] = kept inputs, oldest first
         conv = F.silu(F.conv1d(xp.unsqueeze(0), cw.unsqueeze(1), groups=x.shape[1])[0].t())
         vv = conv[:, : m * vd].view(T, m, hv, dv)
         kk = l2n(conv[:, m * vd : m * vd + m * kd].view(T, m, hk, dk))
@@ -93,7 +96,7 @@ class Dory2:
         g = -torch.exp(self.w(p + "A_log").float()) * F.softplus(a + self.w(p + "dt_bias").float())   # [T, hv]
         beta = torch.sigmoid(b).view(T, m, hv)
         grp = hv // hk
-        S = torch.zeros(hv, dk, dv)
+        S = torch.zeros(hv, dk, dv) if S0 is None else S0.clone()
         out = torch.empty(T, hv, dv)
         for t in range(T):
             S = S * torch.exp(g[t]).view(hv, 1, 1)                     # decay once, on the first sub-step
@@ -106,7 +109,9 @@ class Dory2:
         o = o.view(T, hk, vd // hk)
         o = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + self.eps)
         o = o.reshape(T, vd) * self.w(p + "norm.weight").float()
-        return lin(o, self.w(p + "out_proj.weight"))
+        if ret_state:
+            return o, S, x[-(K - 1):] if x.shape[0] >= K - 1 else torch.cat([cs0, x], 0)[-(K - 1):]
+        return o
 
     def sublayer(self, i, x, c):
         p = f"model.layers.{i}."

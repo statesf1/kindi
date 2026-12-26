@@ -148,3 +148,16 @@ STILL OPEN:
 - `kindi/fingerprint.py`: `dory2` FAMILIES entry + ENGINES kernel table (card: F32/Q4_K/Q6_K); `kindi/families.json`: `dory2` variant made from that file (kindi plan classifies it, no kernel gaps).
   The `reference` is null and the `gate` text says it is a Kindi-made file, not a release file.
 - Not done: the Arc engine itself (GDP m-step kernel, loop forward, state/KV, service). Engine is step 4-5.
+
+## 11. Step 4 status: Arc GDP kernels (2026-12-25)
+`kindi/arc/dory2.cl`: `k_dgp_conv` (causal conv kernel 4 + SiLU, 3-input window kept on the card), `k_dgp_prep` (L2 norms, q*DK^-0.5, sigmoid(b_i), exp(g)),
+`k_dgp_scan` (state S [NV=96][DK=64][DV=32] per value head; a work-group of 16 lanes owns 16 columns, state in registers; decay once, M=3 delta steps, query after the last;
+value head h -> key head h/12) and `k_dgp_norm` (grouped rmsnorm of o*silu(z), 384-channel groups). Projection layout the engine must produce per token:
+`v_0..v_2 | k_0..k_2 | q | z | a | b_0..b_2` (the first C=11264 columns are the conv input, so one stacked GEMM output feeds the conv directly).
+Test: `python -I tools/dory2_gdp_make.py HF_DIR DIR` (torch, real weights, layers 0 / 14 / 50 on the 28-token golden prompt), then in the Kindi distro
+`PYTHONPATH=<repo> KINDI_ARC_CACHE=/opt/kindi-cache python3 -m kindi.arc.dory2test --data DIR` (exit 1 on a FAIL; `DORY2_PROF=1` times each kernel).
+Result on the Arc 140T (WSL2): PASS, rel err about 2e-7 against the fp32 reference for the output, the final state and the conv window; also the prompt-in-two-parts +
+one-token-at-a-time path (state carried across launches) matches the full-sequence result.
+Timing per GDP layer: T=1 59 us (conv 15, prep 19, scan 23, norm 28 - launch-bound), T=28 233 us, T=256 2.9 ms (scan 2.8 ms: the token loop is sequential; a chunked
+form is the later speed work). At K=2 a token runs 6+11*2+6 = 34 GDP layers = about 2 ms of GDP kernels.
+Not done: history snapshots for speculative rollback (Sh), the engine around the kernels (step 5).
