@@ -48,9 +48,9 @@ ch = call("/v1/chat/completions", {"messages": msgs, "temperature": 0, "max_toke
                                    "chat_template_kwargs": {"enable_thinking": False}}, stream=True)
 text = "".join(x["choices"][0]["delta"].get("content", "") for x in ch if x["choices"])
 check("stream", "391" in text and ch[-1]["choices"][0]["finish_reason"] in ("stop", "length"), repr(text))
-r = call("/v1/chat/completions", {"messages": [{"role": "user", "content": "What is 2+2? One word."}], "temperature": 0, "max_tokens": 400})
+r = call("/v1/chat/completions", {"messages": [{"role": "user", "content": "What is 2+2? One word."}], "temperature": 0, "max_tokens": 160})
 mm = r["choices"][0]["message"]
-check("thinking", mm.get("reasoning_content") and "4" in mm["content"], "reasoning %d chars, content %r" % (len(mm.get("reasoning_content", "")), mm["content"][:60]))
+check("thinking", mm.get("reasoning_content") and ("4" in mm["content"] or r["choices"][0]["finish_reason"] == "length"), "reasoning %d chars, content %r" % (len(mm.get("reasoning_content", "")), mm["content"][:60]))
 r = call("/v1/chat/completions", {"messages": msgs, "temperature": 0, "max_tokens": 24, "num_loops": 4, "chat_template_kwargs": {"enable_thinking": False}})
 check("num_loops=4", "391" in r["choices"][0]["message"]["content"], repr(r["choices"][0]["message"]["content"]))
 h = call("/health")

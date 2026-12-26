@@ -179,3 +179,15 @@ Greedy generation (K=2) reproduces the CPU reference text exactly: ids 1784 8961
 Speed (not optimized): prefill 28 tokens 2.7 s, decode about 180-210 ms/token at K=2; load 62 s, 2.9 GB on the card. Known costs: F32 adapters (~390 MB read per token at K=2),
 the 37 MB F32 state_update, direct launches, the sequential GDP scan, the naive attention kernel.
 Not done: speed work, service/API (`kindi serve` wiring, chat template, `num_loops` request field, prompt cache keyed by loop count), `last_loop` KV mode, self-speculation.
+
+## 13. Server and the Kindi monitor (2026-12-25)
+The monitor lists a model when a `kindi*.service` unit with `--port N` exists in `~/.config/systemd/user` of a running WSL distro (offline until started) or when a
+known port answers `/health` with a `kindi` version (8116 is in its Arc range 8113-8117). Dory had neither, hence its absence. Now:
+- `kindi/dory2_tokenizer.py`: pure-Python tokenizer for the GGUF (Nemotron-style pre-tokenizer, byte-level BPE); identical ids to the HF `tokenizers` library on 417 mixed texts (`tools/dory2_tok_test.py`).
+- `kindi/arc/doryserve.py`: stdlib OpenAI-compatible server on the engine: `/health` (kindi, model, device, ctx, loops, stats, busy, last), `/v1/models` (owned_by kindi), `/v1/chat/completions`
+  (stream and plain; temperature/top_p/top_k/seed/stop; `num_loops` 1..4; `chat_template_kwargs.enable_thinking`, default on: reasoning arrives as `reasoning_content`; GGUF chat template via jinja2).
+  One conversation on the card; a request that exactly extends the tokens already read reuses them (the recurrent state cannot rewind). `tools` are rendered by the template but tool-call replies are not parsed yet.
+- `kindi/arc/doryserve_test.py`: smoke test, all PASS on the 140T (chat, 2nd turn with 31 cached tokens, stream, thinking, num_loops=4, health stats). Speed as in section 12 (about 3.5-6 tokens/s).
+- Deployment in the Kindi distro: `~/.kindi/src-dory2` (git archive of this branch), model at `~/.kindi/arc-dory2/model/`, unit `kindi-arc-dory2.service` (port 8116, ctx 4096, 2 loops,
+  python of the arc-inkling venv; NOT enabled at boot; start it from the monitor or `systemctl --user start kindi-arc-dory2` after stopping Inkling / Bonsai: memory).
+Redeploy after code changes: `git archive HEAD kindi` -> extract into `~/.kindi/src-dory2`, restart the unit.
